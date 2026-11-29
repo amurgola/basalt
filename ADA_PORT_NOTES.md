@@ -282,7 +282,7 @@ the fallback so the trap is never launched.
 - CPU 125/125, GPU 178 with the 5 known fails plus upstream's `inkling2_checkpoint_round_trip` (#808 saves fewer cells than
   `running_bytes()` counts) and `adapter_builtin_test` (#820's qwen35moe); SASS of 77 files as upstream's; Flash-Next
   output identical (`--expert-cache 5500`); decode_tps 182.1 against 182.3 (both 12 % below 11-26 at the same clocks:
-  the desktop's load that night).
+  the monitor on the 4090, its desktop taking VRAM and GPU time).
 - Inkling MX8 fp16 against fork_4090: conv +1.3 % (se 1.7), prose -2.5 % (se 0.7), the no-thinking struct text -4.9 %
   (upstream's q8p chain projections +6 % a visit), 16K level; gate at 16,384: 0.00295 / 97.60 % (0.00286 / 97.79 %
   before; the tile kernels 0.00288 / 97.66 %); `--diag-batch-check`, 2 slots, int8 and fp16 KV: 0 of 96 windows differ.
