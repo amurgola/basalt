@@ -322,7 +322,7 @@ void test_invariance_and_segmented(std::mt19937& rng) {
     w2.destroy();
 }
 
-void test_q8_planes_mmvq_parity(std::mt19937& rng) {
+void test_q8_planes_mmvq_parity_path(std::mt19937& rng, const char* path) {
     namespace bk = basalt::kernels;
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
@@ -368,8 +368,8 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                 size_t bad = 0, first = 0;
                 for (size_t i = 0; i < b.size(); ++i)
                     if (std::memcmp(&single_ref[i], &b[i], 4) != 0) { if (!bad) first = i; ++bad; }
-                std::printf("FAIL native_q8_planes_mmvq row-invariance %s T=%d (not bitwise identical to T=1): %zu differ, first col %zu row %zu: %.9g vs %.9g\n",
-                            s.name, T, bad, first / s.M, first % s.M, single_ref[first], b[first]);
+                std::printf("FAIL native_q8_planes_mmvq [%s] row-invariance %s T=%d (not bitwise identical to T=1): %zu differ, first col %zu row %zu: %.9g vs %.9g\n",
+                            path, s.name, T, bad, first / s.M, first % s.M, single_ref[first], b[first]);
                 std::exit(1);
             }
             if (T <= 8) {
@@ -382,12 +382,12 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                 }
                 const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
                 if (rel > 1e-5) {
-                    std::printf("FAIL native_q8_planes_mmvq %s T=%d max_abs=%.3e rel=%.3e\n", s.name, T, max_abs, rel);
+                    std::printf("FAIL native_q8_planes_mmvq [%s] %s T=%d max_abs=%.3e rel=%.3e\n", path, s.name, T, max_abs, rel);
                     std::exit(1);
                 }
             }
         }
-        std::printf("PASS native_q8_planes_mmvq %s T=1..128: bitwise row-invariant & matches native_q8_0_mmvq (rel <= 1e-5)\n", s.name);
+        std::printf("PASS native_q8_planes_mmvq [%s] %s T=1..128: bitwise row-invariant & matches native_q8_0_mmvq (rel <= 1e-5)\n", path, s.name);
         if (s.M == 8664) {
             bk::Q80Segments sg0, sg1;
             sg0.n = sg1.n = 3;
@@ -422,7 +422,7 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                 }
                 auto check_range = [&](size_t off_ref, size_t off_a, size_t cnt, const char* tag) {
                     if (std::memcmp(seg_ref.data() + off_ref, b.data() + off_ref, cnt * sizeof(float)) != 0) {
-                        std::printf("FAIL seg row-invariance %s T=%d (not bitwise identical to T=1)\n", tag, T);
+                        std::printf("FAIL seg [%s] row-invariance %s T=%d (not bitwise identical to T=1)\n", path, tag, T);
                         std::exit(1);
                     }
                     if (T <= 8) {
@@ -432,7 +432,7 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                             mr = std::max(mr, std::abs((double) a[off_a + i]));
                         }
                         if ((mr > 0.0 ? ma / mr : ma) > 1e-5) {
-                            std::printf("FAIL seg %s T=%d rel=%.3e\n", tag, T, mr > 0.0 ? ma / mr : ma);
+                            std::printf("FAIL seg [%s] %s T=%d rel=%.3e\n", path, tag, T, mr > 0.0 ? ma / mr : ma);
                             std::exit(1);
                         }
                     }
@@ -441,11 +441,30 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
                 check_range(TMAX * 6552, 8 * 6552, (size_t) T * 1056, "K");
                 check_range(TMAX * 7608, 8 * 7608, (size_t) T * 1056, "V");
             }
-            std::printf("PASS native_q8_planes_mmvq_segments [6552,1056,1056]x2304 T=1..128: bitwise row-invariant & matches (rel <= 1e-5)\n");
+            std::printf("PASS native_q8_planes_mmvq_segments [%s] [6552,1056,1056]x2304 T=1..128: bitwise row-invariant & matches (rel <= 1e-5)\n", path);
         }
         cudaFree(draw); cudaFree(dpl); cudaFree(dx); cudaFree(dxq); cudaFree(y0); cudaFree(y1);
     }
     cudaStreamDestroy(st);
+}
+
+// below 9.0 both paths of the planes (q8p_w1 / q8p_mma, then the chain); from 9.0 the chain
+bool planes_have_ada_path() {
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           major < 9;
+}
+
+void test_q8_planes_mmvq_parity(std::mt19937& rng) {
+    if (planes_have_ada_path()) {
+        basalt::kernels::native_q8_planes_ada_enable(true);
+        test_q8_planes_mmvq_parity_path(rng, "q8p_w1/q8p_mma");
+        basalt::kernels::native_q8_planes_ada_enable(false);
+        test_q8_planes_mmvq_parity_path(rng, "chain");
+        basalt::kernels::native_q8_planes_ada_enable(true);
+    } else {
+        test_q8_planes_mmvq_parity_path(rng, "chain");
+    }
 }
 
 void run_bench(std::mt19937& rng) {
@@ -564,7 +583,7 @@ void run_bench(std::mt19937& rng) {
 }
 
 // Decode-window projections through Q8_0 planes (native_q8_planes_mmvq) at the batch round's row counts.
-void run_bench_planes(std::mt19937& rng) {
+void run_bench_planes_path(std::mt19937& rng, const char* path) {
     namespace bk = basalt::kernels;
     struct Sh { const char* name; int M, K; };
     const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [200064x2304]", 200064, 2304}};
@@ -594,7 +613,7 @@ void run_bench_planes(std::mt19937& rng) {
         ck(cudaMalloc(&dxq, bk::native_q8_1_bytes(s.K, 128)), "dxq");
         bk::native_quantize_q8_1(dx, dxq, s.K, 128, st);
         ck(cudaMalloc(&y, (size_t) 128 * s.M * sizeof(float)), "y");
-        std::printf("%-24s", s.name);
+        std::printf("%-15s %-24s", path, s.name);
         for (const int T : Ts) {
             for (int i = 0; i < 5; ++i) bk::native_q8_planes_mmvq(dpl, dxq, y, s.K, s.M, T, st);
             ck(cudaEventRecord(e0, st), "r0");
@@ -611,6 +630,18 @@ void run_bench_planes(std::mt19937& rng) {
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     cudaStreamDestroy(st);
+}
+
+void run_bench_planes(std::mt19937& rng) {
+    if (planes_have_ada_path()) {
+        basalt::kernels::native_q8_planes_ada_enable(true);
+        run_bench_planes_path(rng, "q8p_w1/q8p_mma");
+        basalt::kernels::native_q8_planes_ada_enable(false);
+        run_bench_planes_path(rng, "chain");
+        basalt::kernels::native_q8_planes_ada_enable(true);
+    } else {
+        run_bench_planes_path(rng, "chain");
+    }
 }
 
 }  // namespace
