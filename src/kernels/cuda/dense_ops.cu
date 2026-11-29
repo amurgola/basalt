@@ -375,14 +375,14 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
-[[maybe_unused]] constexpr int GP_HV = 48, GP_S = 8, GP_TT = 64, GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
+constexpr int GP_S = 8, GP_TT = 64;
 #ifdef GP_NO_CLUSTER
 #define GP_CLUSTER_DIMS   // no cluster attribute below compute capability 9.0; the kernel traps if it is ever launched
 #else
 #define GP_CLUSTER_DIMS __cluster_dims__(1, 1, GP_S)
 #endif
-// In: FP32 x (two BF16 terms) or BF16 x (exact: one term)
-template <class In>
+// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
+template <class In, int GP_HV>
 __global__ void GP_CLUSTER_DIMS __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
@@ -391,6 +391,7 @@ __global__ void GP_CLUSTER_DIMS __launch_bounds__(128)
     __trap();
 #else
     namespace cg = cooperative_groups;
+    constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
     __shared__ __align__(16) float part[GP_TT * GP_LD];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int rank = blockIdx.z;
@@ -497,7 +498,7 @@ __global__ void GP_CLUSTER_DIMS __launch_bounds__(128)
 // rank q (its K slice: the cluster kernel's loop, copied, so the cluster kernel's own source and its 12.0 code stay
 // upstream's) for the same 16 tokens; the GP_S partial sums meet in shared memory and add in rank order, and the gates
 // are the same expressions, so every gate is the cluster form's arithmetic.  12.0 runs the cluster form.
-template <class In>
+template <class In, int GP_HV>
 __global__ void __launch_bounds__(32 * GP_S)
     gdn_gating_proj_flat_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                                 const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
@@ -505,7 +506,8 @@ __global__ void __launch_bounds__(32 * GP_S)
 #ifndef GP_NO_CLUSTER
     __trap();
 #else
-    __shared__ __align__(16) float part[GP_S][16][2 * GP_HV];   // 48 KiB
+    constexpr int GP_NF = 2 * GP_HV / 8;
+    __shared__ __align__(16) float part[GP_S][16][2 * GP_HV];   // 48 KiB at 48 value heads
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int rank = warp;
     const int64_t tile0 = (int64_t) blockIdx.x * 16, t0 = tile0;
@@ -999,35 +1001,38 @@ static bool gp_clusters() {
     return k == 2;
 }
 
-template <class In>
+template <class In, int HV>
 static void gating_launch(const In* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                           int64_t T, int64_t K, void* stream) {
     if (gp_clusters())
-        gdn_gating_proj_kernel<In><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
+        gdn_gating_proj_kernel<In, HV><<<dim3((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S), 128, 0, (cudaStream_t) stream>>>(
             x, w_ab, dt, ssm_a, gate, beta, T, K);
     else
-        gdn_gating_proj_flat_kernel<In><<<(unsigned) ((T + 15) / 16), 32 * GP_S, 0, (cudaStream_t) stream>>>(
+        gdn_gating_proj_flat_kernel<In, HV><<<(unsigned) ((T + 15) / 16), 32 * GP_S, 0, (cudaStream_t) stream>>>(
             x, w_ab, dt, ssm_a, gate, beta, T, K);
 }
 
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
-    if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
+    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    gating_launch<float>(x, w_ab, dt, ssm_a, gate, beta, T, K, stream);
+    if (HV == 32) gating_launch<float, 32>(x, w_ab, dt, ssm_a, gate, beta, T, K, stream);
+    else gating_launch<float, 48>(x, w_ab, dt, ssm_a, gate, beta, T, K, stream);
     check("gdn_gating_proj");
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
-    if (HV != GP_HV || K % (32 * GP_AHEAD * GP_S) != 0) {
+    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    gating_launch<__nv_bfloat16>(reinterpret_cast<const __nv_bfloat16*>(x), w_ab, dt, ssm_a, gate, beta, T, K, stream);
+    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
+    if (HV == 32) gating_launch<__nv_bfloat16, 32>(xb, w_ab, dt, ssm_a, gate, beta, T, K, stream);
+    else gating_launch<__nv_bfloat16, 48>(xb, w_ab, dt, ssm_a, gate, beta, T, K, stream);
     check("gdn_gating_proj");
 }
 
