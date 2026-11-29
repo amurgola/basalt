@@ -280,18 +280,20 @@ the fallback so the trap is never launched.
   (bulk copies) go to the per-tile kernels.
 - Gemma 4: a pack with NVFP4 experts is refused below 12.x (its prompts read them with fp4::run); `--experts-mxfp8` for
   every layer runs. Gemma 4 and ERNIE parity tests pass; no Gemma 4, ERNIE or Qwen3.8-35B-A3B pack has been run here.
-- CPU 125/125, GPU 178 with the 5 known fails plus upstream's `inkling2_checkpoint_round_trip` (#808 saves fewer cells than
-  `running_bytes()` counts) and `adapter_builtin_test` (#820's qwen35moe); SASS of 77 files as upstream's; Flash-Next
-  output identical (`--expert-cache 5500`); decode_tps 182.1 against 182.3 (both 12 % below 11-26 at the same clocks:
-  the monitor on the 4090, its desktop taking VRAM and GPU time).
-- Inkling MX8 fp16 against fork_4090: conv +1.3 % (se 1.7), prose -2.5 % (se 0.7), the no-thinking struct text -4.9 %
-  (upstream's q8p chain projections +6 % a visit), 16K level; gate at 16,384: 0.00295 / 97.60 % (0.00286 / 97.79 %
-  before; the tile kernels 0.00288 / 97.66 %); `--diag-batch-check`, 2 slots, int8 and fp16 KV: 0 of 96 windows differ.
-- Several requests at once (int8 KV, slots of 2,048, greedy, old / new / pool rotated over 6 servers): prose +0.9 % at
-  one request, +1.6 % at two, the KV pool level. Windows hold 3 to 5 rows a request, so at four requests the old fork's
-  int8-MMA grouped kernels (from 160 entries, MXFP8 from 128) ran 20 of 22,396 expert calls: their loss costs nothing
-  here (both builds ran `--vram-reserve-mib 512`: at the default the new one refuses four slots, though two leave 2.3 GB
-  free; the old one refuses eight).
+- CPU 125/125, GPU 178 with the 5 known fails plus upstream's `inkling2_checkpoint_round_trip` (#808 saves fewer
+  cells than `running_bytes()` counts) and `adapter_builtin_test` (#820's qwen35moe); SASS of 77 files as upstream's;
+  Flash-Next output identical (`--expert-cache 5500`); decode_tps 182.1 against 182.3 (both 12 % below 11-26 at the
+  same clocks: the monitor on the 4090, its desktop taking VRAM and GPU time).
+- Inkling MX8 after the merge alone: conv +1.3 %, prose -2.5 %, the no-thinking struct text -4.9 %, gate 0.00295 /
+  97.60 % (0.00286 / 97.79 % before). Causes: upstream's chain projections (native_q8p_chain_kernel) cost a window of
+  2-4 rows 2-6 % more here; the grouped experts' input went through the fast-math native_quantize_q8_1. Below 9.0 the
+  planes take the old q8p_w1 / q8p_mma again (`*_ada`; `INK_Q8P_CHAIN=1` the chain) and that input quantize_q8_1_rows
+  (IEEE): the gate's rows are the old fork's bit for bit, a window of 2 / 3 / 4 rows +0.1 / +0.6 / +0.9 % against the
+  old fork (the integration alone +2.0 / +2.4 / +6.3 %), conv, prose and struct level (one session, interleaved). The
+  struct text swings about 2 % run to run on every build (the lookup skip rule's fixed 0.90 rate: 15 or 70 lookups).
+- Several requests at once (int8 KV, 4 slots of 2,048, `--vram-reserve-mib 256`: at the default the integration refuses
+  four slots though two leave 2.3 GB free): against the chain +0.8 / +2.7 / +2.6 % at 1 / 2 / 4. Windows hold 3 to 5
+  rows a request, so the old fork's int8-MMA grouped experts (from 160 entries) ran 20 of 22,396 calls at four: no loss.
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
