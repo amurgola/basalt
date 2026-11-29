@@ -1722,7 +1722,8 @@ private:
                 experts_down(ec, mf, rows, k.stream);
             }
         } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
-            bk::native_quantize_q8_1(nrm, x.xq_[0], (int) E, rows, k.stream);
+            if (k.tile_experts) bk::native_quantize_q8_1(nrm, x.xq_[0], (int) E, rows, k.stream);
+            else bk::quantize_q8_1_rows(nrm, rows, E, x.xq_[0], k.stream);   // every layer's rows here: the IEEE q8_1 bits
             bk::native_expert_grouped(ec.L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_,
                                       std::min(ec.pairs, g_.n_expert), ec.pairs, x.xq_[0], x.ex_h_, x.ex_rows_, k.stream);
             if (on_cpu) {
