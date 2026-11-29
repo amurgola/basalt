@@ -244,6 +244,7 @@ struct Lane {
     int32_t* rec_n = nullptr;                   // [visit] how many
     bool ra_on = false, pf_on = false;
     bool side_reads = true;                     // the experts' prefetch and read-ahead beside the attention and the glue
+    bool tile_experts = true;                   // NVFP4 / MXFP8 experts on the tile kernels (experts.cu), else grouped
     bool guess_pf = false;                      // the card guesses the next visit's experts into L2 (guess_prefetch_fits)
     int32_t* win_ids = nullptr;                 // [visit][kMaxRows][n_used] the last window's routed ids (with copies)
 };
@@ -252,6 +253,17 @@ struct Lane {
 // pass more than they save: the side kernel takes the memory bandwidth the attention and the projections need, and an SM
 // holding its blocks changes its split of L1 and shared memory for the attention only once they end.
 static bool side_reads_on(int device) {
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    return major >= 9;
+}
+
+// The routed experts' tile kernels sum f16 products in fp32 from compute capability 9.0. Below it the grouped kernels,
+// whose NVFP4 gate/up products are int8, cost a decode window less (the MMA rate of f16 with fp32 sums is lower).
+static bool tile_experts_on(int device) {
     int major = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -336,6 +348,7 @@ public:
             Lane& k = lane_[1];
             k.device = m_.card_device(1);
             k.side_reads = side_reads_on(k.device);
+            k.tile_experts = tile_experts_on(k.device);
             k.guess_pf = guess_prefetch_fits(k.device);
             cudaSetDevice(k.device);
             bool sok = cudaStreamCreateWithFlags(&k.stream, cudaStreamNonBlocking) == cudaSuccess &&
@@ -472,6 +485,7 @@ public:
         lane_[0] = Lane{m_.device(), &sh_->x, stream_, ra_st_, pf_st_, ra_ev_, ra_join_, gs_ev_, pf_ev_, pf_join_, hand0_, ex_tally_,
                         rec_blobs_, rec_n_};
         lane_[0].side_reads = side_reads_on(m_.device());
+        lane_[0].tile_experts = tile_experts_on(m_.device());
         lane_[0].win_ids = win_ids_;
         lane_[0].guess_pf = guess_prefetch_fits(lane_[0].device);
         lane_[1].x = &sh_->x1;
@@ -1696,7 +1710,7 @@ private:
         mf.resid = x.resid_;
         mf.out = out;
         mf.tap = tap;
-        const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
+        const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type && k.tile_experts;
         if (fast_experts) {
             experts_gate_up(ec, k.stream);
             if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
@@ -1715,7 +1729,8 @@ private:
                 sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
                 fork_open_ = false;
             }
-            experts_finish(ec, mf, rows, k.stream);
+            if (k.tile_experts) experts_finish(ec, mf, rows, k.stream);
+            else experts_finish_par(ec, mf, rows, k.stream);
         }
     }
 

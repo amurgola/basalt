@@ -116,6 +116,43 @@ __global__ void __launch_bounds__(256) finish_rows_kernel(Finish f, int n_segs) 
     }
 }
 
+// The same finish, a block a row and a thread a channel (Finish::finish's arithmetic for one row, copied so that code
+// stays upstream's): the rows of a window are independent (a row's ring slot is none another row reads), so they run in
+// parallel where finish_rows_kernel walks a segment's rows in one block. Taken after the grouped experts below 9.0.
+__global__ void __launch_bounds__(256) finish_row_par_kernel(Finish f) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = (int) blockIdx.x, c = (int) blockIdx.y * 256 + (int) threadIdx.x;
+    if (r >= f.rows || c >= kWidth) return;
+    const MoeFinish& a = f.a;
+    const int s = f.seg(r);
+    int r0, r1;
+    f.span(s, r0, r1);
+    const bk::WindowSegs& at = seg_table(a.seg);
+    float* const ring = at.n > 0 ? a.seg.c[s].m_ring : a.ring;
+    float acc = 0.f, x0 = 0.f;
+#pragma unroll
+    for (int j = 0; j < kConv; ++j) {
+        const float tap = a.taps[c * kConv + (kConv - 1 - j)];
+        float x;
+        if (r - j >= r0) {
+            x = 0.f;
+            for (int q = 0; q < a.k; ++q)
+                x = fmaf(a.w[(r - j) * a.k + q], __ldcg(a.rows + ((size_t) (r - j) * a.k + q) * kWidth + c), x);
+        } else {
+            const int p = a.pos[r] - j;
+            x = p < 0 ? 0.f : ring[(size_t) (p % kConvRing) * kWidth + c];
+        }
+        if (j == 0) x0 = x;
+        acc = fmaf(tap, x, acc);
+    }
+    const size_t i = (size_t) r * kWidth + c;
+    const float y = __fmul_rn(acc + x0, rsqrtf((float) kConv + 1.f)) + a.resid[i];
+    a.out[i] = y;
+    if (a.tap) a.tap[i] = y;
+    ring[(size_t) (a.pos[r] % kConvRing) * kWidth + c] = x0;   // a window's slots: none its rows read before it
+}
+
 // The tile shapes by the call's pairs: few pairs (a single conversation's window) take 8-entry tiles of 64 rows and
 // three stages; more take 16-entry tiles of 128 rows; a wide batch 32-entry tiles of 128 rows NVFP4 (an item reads its
 // entries' activations once for twice the weight rows), 64 MXFP8. Every shape gives an entry the same bits. MXFP8 rows
@@ -214,6 +251,13 @@ void experts_finish(const ExpertCall& e, const MoeFinish& mf, int rows, void* st
     bk::launch_pdl(finish_rows_kernel, dim3((unsigned) n_segs, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
                    finish_of(e, mf, rows), n_segs);
     check("experts_finish");
+}
+
+void experts_finish_par(const ExpertCall& e, const MoeFinish& mf, int rows, void* stream) {
+    if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) throw std::runtime_error("inkling2 experts_finish: rows");
+    bk::launch_pdl(finish_row_par_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
+                   finish_of(e, mf, rows));
+    check("experts_finish_par");
 }
 
 namespace {
