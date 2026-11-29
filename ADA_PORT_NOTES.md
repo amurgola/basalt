@@ -251,49 +251,41 @@ the fallback so the trap is never launched.
 - A 5090 (400 W, MX8): conv 347, struct 628, prose 296, 16K 15,820. int8 reads 288 against 512 MiB of cache a token at
   16K and fits 1.68x the context. DQ8 reads prompts 2 % faster here (upstream: MX8 5 %; likely 8.9's MXFP8 on f16 mma).
 
-## Upstream 0.5.7+39: gpu-mode for several cards, Inkling's tensor-core attention (merged 2026-11-24)
-- `gpu-mode` (peer, split) and `gpu-share` replace each model's multi-card logic; here every card may be sm_120 or sm_89
-  in every mode (upstream: sm_89 only as a Flash-Next peer). Inkling's tensor-core attention (#626, #606) is f16 mma and
-  ldmatrix within the card's opt-in limits. Three tests frozen on Blackwell take 8.9 values (ad46f9ef);
-  `prefill_mmq_mxfp4_test` (new) fails IQ2_XS / IQ2_S gate/up alike at every planning SM count: not 8.9's.
-- CPU 111/111, GPU the 4 known fails; output identical; SASS of 35 files as upstream's; decode_tps 200.2 against 200.1.
-- Inkling (#579 changes its bits): gate MX8 / DQ8 0.00296 / 97.73 %, int8 0.00343 / 97.45 and 0.00345 / 97.40 %; MX8
-  struct -6.6 % from another greedy text; with #643 all experts stay on the card up to MX8 80,918 / 135,718, DQ8
-  77,500 / 130,129 (fp16 / int8).
+## Upstream 0.5.7+39, +79 and +148 (merged 2026-11-24 to 11-26)
+- +39: `gpu-mode` / `gpu-share` replace each model's multi-card logic; here every card may be sm_120 or sm_89 in every
+  mode (upstream: sm_89 only as a Flash-Next peer). Inkling's tensor-core attention (#626, #606) is f16 mma within the
+  opt-in limits; three Blackwell-frozen tests take 8.9 values (ad46f9ef). Inkling's gate (#579's bits) MX8 / DQ8 0.00296 /
+  97.73 %; all experts on the card up to MX8 80,918 / 135,718, DQ8 77,500 / 130,129 (fp16 / int8).
+- +79: upstream builds one compute capability (#450); here one Blackwell one and 89 ("120;89", "121;89", "89"). #657's
+  128x128 Q8 GEMM: `gemm_ada_kernel` gets a 128x128 instance (`q8_gemm_test` bitwise). #652's batched head took the
+  hoisted-load fix again (91ea05ad); #673's window ring sums to other bits (an 8.9 hash). Gate MX8 0.00286 / 97.79 %;
+  conv -3.3 % and struct -12 % were other texts: over 10 seeds level (conv +1.9 %, se 1.3; prose -0.5 %, se 0.5).
+- +148: gdn_window.cu's fork changes on #744's per-form `RecSmem`; `BASALT_MODELS` required (ada_build.bat passes `all`);
+  DFlash 2's residual add spelled out below 9.0 (the compiler fused it into an FMA). decode_tps 206.5 against 205.1; MX8
+  conv / prose +0.9 / +1.0 %. DFlash 2 on a pack converted here (`--dflash2`): prose +10.8 % (se 1.1), conv +0.8 %,
+  struct -1.4 % against DSpark; its drafter costs 1.24 ms a window, 0.55 of it the whole head read as Q8 (the FP4 copy
+  needs rows in 128s and the vocabulary is 200,058, on sm_120 too).
+- Each: CPU all pass, GPU the known fails (+148 also `batch_graph_memory_test`: Windows lets cudaMalloc run past VRAM);
+  Flash-Next output identical; SASS as upstream's.
 
-## Upstream 0.5.7+79: Inkling's 16-row windows, a 128x128 Q8 GEMM, Arm64 and 12.1 (merged 2026-11-25)
-- Upstream's build takes one compute capability, 12.0 or 12.1 (#450, cmake/target_arch.cmake); here one Blackwell one
-  and 89 ("120;89", "121;89", "89"; "120;121" is refused), and device.cu / gpu_select.cpp take cuda_cc_is_ours() or 8.9.
-- #657's 128x128 TMA Q8 GEMM: below 9.0 `gemm_ada_kernel` is a template with a 64x64 and a 128x128 instance (16 warps,
-  70 KiB, one CTA an SM) on upstream's tile rule; `q8_gemm_test` replays a 1601 x 8190 x 704 case bit for bit.
-  `--bench`, 3 runs: -3.8 / -2.4 % at 4096 tokens (Inkling's chunk), +2.6 % at 2048.
-- #652's batched drafter head read its pick as 0.5.5's solo head did (the load hoisted above the barrier on 8.9): the
-  same fix (91ea05ad). #673's tensor-core window ring sums to other bits here; its hash takes the 8.9 value.
-- CPU 112/112, GPU the 5 known fails; output identical; SASS of 42 files as upstream's; decode_tps a tie (195.3 / 195.5).
-- Inkling MX8: gate level or lower (fp16 MX8 0.00286 / 97.79 %, DQ8 0.00287 / 97.75 %; int8 as before); 16K prompt
-  +2.5 %; per-width verify costs level (1-2 tokens +1-2 %, 5-8 tokens -2-3 %). Conv -3.3 % (5 seeds) and struct -12 %
-  are other texts, not kernel cost: on one shared text (struct without thinking) the split kernels, which int8 KV
-  always takes, are 4.4 % (MX8) / 2.8 % (DQ8) slower than #673's ring; over 10 seeds they are level (conv +1.9 %, se
-  1.3; prose -0.5 %, se 0.5); greedy struct thinks twice as long after a slip (it relists the 200 items). The 16-row
-  windows' buffers lower the all-on-card context to MX8 80,020 / 134,265, DQ8 76,620 / 128,678 (fp16 / int8).
-
-## Upstream 0.5.7+148: Inkling's DFlash 2 drafter and kernels, #744's fixes (merged 2026-11-26)
-- Conflicts: gdn_window.cu (#744 laid `RecSmem` out per form; the fork's `REC_NO_CLUSTER` stubs, split-form state write
-  below 9.0 and `dec_gdnf_mode()` sit on that layout), Inkling's session.cpp (#730's deferred guess prefetch keeps
-  `side_reads`), CMakeLists.txt. `BASALT_MODELS` is required (#731): ada_build.bat passes `all`. Nothing new needs sm_90+.
-- `dflash2_parity`: the sm_89 compiler fused the residual add into an FMA for some values in conv2_add and for all in the
-  fused kernel (2 % of values a rounding apart); below 9.0 both spell out sm_120's steps (bitwise alike, as on sm_120).
-- CPU 113/113, GPU the 5 known fails and `batch_graph_memory_test` (Windows: cudaMalloc gave 122.7 GiB, past VRAM into
-  system memory, and a graph still instantiates); Flash-Next output identical (fp16, int8 KV); SASS of 49 files as
-  upstream's. A/B 2 pairs, `ram-experts=59.5GB`: decode_tps 206.5 against 205.1, prefill 16K / 64K +0.4 / -0.3 %.
-- Inkling MX8 fp16: gate as at +79 (0.00286 / 97.79 %); conv / prose +0.9 / +1.0 % over seeds 2-5 (se 0.2), struct
-  +1.7 %, the no-thinking struct text 559.6 against 549.3 tok/s, 16K -0.2 %.
-- DFlash 2 on an MX8 pack converted here (`--dflash2`, incoai/Inkling-2-Mini-DFlash2 at 4f9088ea; its 656 target tensors
-  are the MX8 pack's bytes): `inkling2_checkpoint_round_trip` 47/47 (skips without `BASALT_INKLING2_PACK`), gate as MX8's.
-  Against the DSpark pack, one binary, seeds 2-9, same token counts: prose +10.8 % (se 1.1, every seed), conv +0.8 % (se
-  0.8), struct -1.4 %, no-thinking text and 16K level; accepted 45 / 57 / 83 % -> 60 / 63 / 87 % (prose / conv / struct).
-  nsys: the drafter takes 1.24 ms a window (DSpark 0.56), 0.55 the whole head as Q8 (490 MB, ~890 GB/s): its FP4 copy
-  needs rows in 128s, the vocabulary is 200,058 (sm_120 too; FP4 reads 259 MB, untried). bf16 mma on both: not 8.9's.
+## Upstream 0.6.0+60: Gemma 4, ERNIE-5.5-Flash, Qwen3.8-35B-A3B, Inkling at 64 requests (merged 2026-11-29)
+- Conflicts: gu2.cuh (`launch_dependent_smem` takes the `pdl_kernel_ok` fallback), dense_ops.cu (the gating at 48 or 32
+  value heads: the flat form below 9.0 is a template too, `dense_ops_parity` runs both), Inkling's attn / glue / prompt /
+  session (#818's `guess_pf` beside `side_reads`; #808 removed moe_finish_kernel). 103 of 106 fork files keep their diff.
+- #808 runs Inkling's NVFP4 / MXFP8 experts on tile kernels (experts.cu, sm_120a only, guarded from 9.0): every MX8
+  window trapped on 8.9. They now build for 8.9 (E2M1 by a byte_perm table, the same bits), but their f16 MMAs with fp32
+  sums take 29 % more GPU time here than the grouped kernels' int8 ones: below 9.0 (`tile_experts`) the session takes
+  native_expert_grouped again, with a finish a block a row (`experts_finish_par`, bitwise upstream's finish_rows_kernel,
+  which walks a window in 9 blocks). The grouped stream grids at 2304 x 1152 (bulk copies) go to the per-tile kernels.
+- Gemma 4: a pack with NVFP4 experts is refused below 12.x (its prompts read them with fp4::run); `--experts-mxfp8` for
+  every layer runs. Gemma 4 and ERNIE parity tests pass; no Gemma 4, ERNIE or Qwen3.8-35B-A3B pack has been run here.
+- CPU 125/125, GPU 178 with the 5 known fails plus upstream's `inkling2_checkpoint_round_trip` (#808 saves fewer cells than
+  `running_bytes()` counts) and `adapter_builtin_test` (#820's qwen35moe); SASS of 77 files as upstream's; Flash-Next
+  output identical (`--expert-cache 5500`); decode_tps 182.1 against 182.3 (both 12 % below 11-26 at the same clocks:
+  the desktop's load that night).
+- Inkling MX8 fp16 against fork_4090: conv +1.3 % (se 1.7), prose -2.5 % (se 0.7), the no-thinking struct text -4.9 %
+  (upstream's q8p chain projections +6 % a visit), 16K level; gate at 16,384: 0.00295 / 97.60 % (0.00286 / 97.79 %
+  before; the tile kernels 0.00288 / 97.66 %); `--diag-batch-check`, 2 slots, int8 and fp16 KV: 0 of 96 windows differ.
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
