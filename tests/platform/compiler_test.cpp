@@ -28,7 +28,11 @@ int main() {
     std::memcpy(vendor + 4, &r[3], 4);
     std::memcpy(vendor + 8, &r[2], 4);
     std::printf("compiler: cpuid vendor %s, highest leaf %u\n", vendor, r[0]);
+#if BASALT_HOST_X86
     check(r[0] >= 1 && vendor[0] != 0, "cpuid leaf 0 names a vendor");
+#else
+    check(r[0] == 0 && vendor[0] == 0 && xgetbv0() == 0, "cpuid answers no leaf off x86-64");
+#endif
     cpuid(1, 0, r);
     if (((r[2] >> 27) & 1u) != 0) check((xgetbv0() & 0x1) != 0, "XCR0 reports x87 state when OSXSAVE is set");
 

@@ -64,10 +64,12 @@ endif()
 set(_basalt_has_sm90 FALSE)
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 120a are still 120
-  if(NOT (_base STREQUAL "120" OR _base STREQUAL "89" OR _base STREQUAL "86"))
-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for compute capability 12.0, 8.9 and 8.6 only")
+  if(NOT (_base STREQUAL "120" OR _base STREQUAL "121" OR _base STREQUAL "89" OR _base STREQUAL "86"))
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for compute capability 12.0, 12.1, 8.9 and 8.6 only")
   endif()
-  if(_base STREQUAL "120")
+  # 12.1 is the integrated Blackwell of an arm64 machine: the 12.0 code, built for its own number because
+  # a card loads another card's architecture-specific (sm_120a) code no more than an Ada card would.
+  if(_base STREQUAL "120" OR _base STREQUAL "121")
     set(_basalt_has_sm90 TRUE)
   endif()
 endforeach()
@@ -79,15 +81,18 @@ endif()
 # conversions): 120a-real for a 120, 89-real for an 89 and 86-real for an 86, where the same files build their older-card
 # kernels instead.  A 120-only build gets 120a-real alone.
 set(BASALT_CUDA_ARCHS_A "")
+set(BASALT_CUDA_ARCHS_BLACKWELL_A "")   # the Blackwell ones alone, for a target with no older-card form
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")
-  if(_base STREQUAL "120")
-    list(APPEND BASALT_CUDA_ARCHS_A 120a-real)
+  if(_base STREQUAL "120" OR _base STREQUAL "121")
+    list(APPEND BASALT_CUDA_ARCHS_A ${_base}a-real)
+    list(APPEND BASALT_CUDA_ARCHS_BLACKWELL_A ${_base}a-real)
   else()
     list(APPEND BASALT_CUDA_ARCHS_A ${_base}-real)
   endif()
 endforeach()
 list(REMOVE_DUPLICATES BASALT_CUDA_ARCHS_A)
+list(REMOVE_DUPLICATES BASALT_CUDA_ARCHS_BLACKWELL_A)
 # The architectures the build holds device code for (include/basalt/build_archs.hpp): the engine refuses a card of
 # another one at start. A Blackwell main card with an Ada tier card needs both: -DCMAKE_CUDA_ARCHITECTURES="120;89".
 string(REPLACE ";" "," _basalt_arch_list "${CMAKE_CUDA_ARCHITECTURES}")
@@ -166,6 +171,12 @@ else()
   # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
   set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
   set(_isa_avx1_flags "-mavx")
+endif()
+if(NOT BASALT_HOST_X86)
+  # no x86 vector files in the build (cmake/platform.cmake), so nothing takes these
+  foreach(_isa avx512 avx2 avxvnni avxvnniint8 avx1)
+    set(_isa_${_isa}_flags "")
+  endforeach()
 endif()
 
 # ---- artifact -------------------------------------------------------
@@ -668,8 +679,10 @@ if(BUILD_TESTING)
   add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
   target_link_libraries(file_expert_source_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(file_expert_source_test)
-  basalt_cpu_test(NAME file_expert_source_test COMMAND file_expert_source_test)
-  set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
+  if(BASALT_HOST_X86)   # an expert format needs its CPU dot product, an x86 kernel
+    basalt_cpu_test(NAME file_expert_source_test COMMAND file_expert_source_test)
+    set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
+  endif()
   endif()
 
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
@@ -697,8 +710,10 @@ if(BUILD_TESTING)
   # the expert layout text: real models' layouts and the refusals
   add_executable(expert_layout_test tests/core/expert_layout_test.cpp)
   target_link_libraries(expert_layout_test PRIVATE model_qwen4exp_engine)
-  basalt_cpu_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
-  set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
+  if(BASALT_HOST_X86)   # the same: every layout names formats with a CPU dot product
+    basalt_cpu_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
+    set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
+  endif()
   endif()
   # the conversation cache: retention bookkeeping (header-only), the memory budget, the snapshot's validation (host
   # only: CUDA is linked but never initialized) and its transfer-failure paths, and a snapshot round trip on a device
@@ -1790,9 +1805,15 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME route_lossy_test COMMAND route_lossy_test)
 endif()
 
-add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
-            src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
-            src/kernels/cpu/q2_avx2_vnni.cpp)
+# the pool, the probe and the dispatch are the same on every host; the row kernels are x86 files
+add_library(kernels_cpu STATIC src/kernels/cpu/pool.cpp src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp
+            src/kernels/cpu/native_expert.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp)
+if(BASALT_HOST_X86)
+  target_sources(kernels_cpu PRIVATE src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp
+                                     src/kernels/cpu/q2_avx2_vnni.cpp)
+else()
+  target_sources(kernels_cpu PRIVATE src/kernels/cpu/unsupported_host.cpp)
+endif()
 target_include_directories(kernels_cpu PUBLIC include)
 # only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
@@ -1817,7 +1838,11 @@ set_target_properties(ggml_quants PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSIT
 # ggml_cpu_dispatch.cpp picks one at run time (cpu_avx512_ok / cpu_avx2_ok).
 set(_ggml_dots_avx2_flags ${_isa_avx2_flags})
 set(_ggml_dots_avx512_flags ${_isa_avx512_flags})
-foreach(_isa avx2 avx512)
+set(_ggml_dots_isas avx2 avx512)
+if(NOT BASALT_HOST_X86)
+  set(_ggml_dots_isas "")   # ggml_cpu_dots.c is AVX2 at least; ggml_cpu_dispatch.cpp answers "no kernel" without it
+endif()
+foreach(_isa IN LISTS _ggml_dots_isas)
   add_library(ggml_dots_${_isa} OBJECT src/kernels/cpu/ggml/ggml_cpu_dots.c)
   target_include_directories(ggml_dots_${_isa} PRIVATE include src/kernels/cpu/ggml)
   target_compile_options(ggml_dots_${_isa} PRIVATE ${_ggml_dots_${_isa}_flags})
@@ -1829,13 +1854,15 @@ foreach(_isa avx2 avx512)
 endforeach()
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
 # one-pass static linking has no cycle to resolve)
-target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
-                                         src/kernels/cpu/nvfp4_avx512.cpp
-                                         src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
-                                         src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
-                                         src/kernels/cpu/kq_avx2.cpp
-                                         src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
-                                         $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+if(BASALT_HOST_X86)
+  target_sources(kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp
+                                           src/kernels/cpu/nvfp4_avx512.cpp
+                                           src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
+                                           src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
+                                           src/kernels/cpu/kq_avx2.cpp
+                                           src/kernels/cpu/kq_avx1.cpp
+                                           $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+endif()
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
 if(MSVC)
@@ -1928,7 +1955,7 @@ set_target_properties(prefill_fp4_dense PROPERTIES CUDA_ARCHITECTURES "${BASALT_
 target_include_directories(prefill_fp4_dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4_dense PUBLIC ${_gpu_runtime_target})
 add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu)
-set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES 120a-real)
+set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCHS_BLACKWELL_A}")
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC prefill_fp4_dense mmq ${_gpu_runtime_target})
 add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)
@@ -2050,12 +2077,14 @@ if(BUILD_TESTING)
 endif()
 endif()
 if(BUILD_TESTING)
+  if(BASALT_HOST_X86)   # calls the AVX2 / AVX-512 row kernels by name
   add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   add_executable(native_expert_bench tests/kernels/native_expert_bench.cpp)
   target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_bench PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
+  endif()
   # IQ1_S and the limited-SwiGLU expert pairs at the DeepSeek geometry, GPU and CPU tiers against a double reference
   add_executable(iq1s_parity tests/kernels/iq1s_parity.cpp)
   target_include_directories(iq1s_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -2069,7 +2098,9 @@ if(BUILD_TESTING)
   endif()
   basalt_gpu_test(NAME iq1s_parity COMMAND iq1s_parity)
   set_tests_properties(iq1s_parity PROPERTIES TIMEOUT 300)
-  basalt_cpu_test(NAME iq1s_parity_cpu COMMAND iq1s_parity --cpu)
+  if(BASALT_HOST_X86)   # the CPU tier's rows: x86 kernels
+    basalt_cpu_test(NAME iq1s_parity_cpu COMMAND iq1s_parity --cpu)
+  endif()
   if(BASALT_MODEL_QWEN4EXP)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity tests/models/qwen4exp/kernels/dec_moe_parity.cpp)
@@ -2078,6 +2109,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   endif()
+  if(BASALT_HOST_X86)   # native_expert_parity's tests
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.
   foreach(_pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q6_K/q8_0 q8_0/q8_0 q4_K/q5_0 q5_0/q8_0 q2_K/q8_0 q3_K/q8_0)
@@ -2103,6 +2135,7 @@ if(BUILD_TESTING)
   # NVFP4 on the CPU tier: AVX2/AVX-512 dots vs plain C, the expert with its tail scales vs a double reference
   basalt_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
+  endif()
 endif()
 # real-weight checks: test programs, not part of a release
 if(BUILD_TESTING)
@@ -2139,6 +2172,7 @@ if(BUILD_TESTING)
   add_executable(dequant_bf16_test tests/kernels/dequant_bf16_test.cpp)
   target_link_libraries(dequant_bf16_test PRIVATE kernels artifact ${_gpu_runtime_target})
 
+  if(BASALT_HOST_X86)   # the x86 row kernels by name
   # the CPU expert kernels on each instruction set side by side (timing; the parity checks are native_expert_parity)
   add_executable(avx_bench tests/kernels/cpu/avx_bench.cpp)
   target_link_libraries(avx_bench PRIVATE kernels_cpu)
@@ -2155,6 +2189,7 @@ if(BUILD_TESTING)
   target_link_libraries(mxfp8_cpu_rows_test PRIVATE kernels_cpu)
   basalt_cpu_test(NAME mxfp8_cpu_rows_test COMMAND mxfp8_cpu_rows_test)
   set_tests_properties(mxfp8_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  endif()
 
   # Both tests run on a synthetic expert fixture by default; --file experts.bin (the pack's experts section) checks real blobs.
 

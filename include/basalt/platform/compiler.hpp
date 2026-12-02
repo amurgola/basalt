@@ -1,22 +1,31 @@
 // include/basalt/platform/compiler.hpp - the compiler- and CPU-specific spellings the host code needs, behind
 // one name each, so no source file asks which compiler it is built with.
 //
-// x86-64 only: the engine's CPU kernels are AVX2 / AVX-512. Every function is inline and maps to the one instruction
-// or builtin each compiler gives for it.
+// The engine's CPU kernels are AVX2 / AVX-512, so the CPUID readings exist on x86-64 alone (BASALT_HOST_X86). On
+// another host (aarch64) the probes below answer "no" and the spellings that are not x86's still work. Every function
+// is inline and maps to the one instruction or builtin each compiler gives for it.
 #pragma once
 
 #include <cstdint>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define BASALT_HOST_X86 1
+#else
+#define BASALT_HOST_X86 0
+#endif
+
+#if BASALT_HOST_X86
 #include <immintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
 #include <cpuid.h>
 #endif
+#endif
 
 // Marks a function that uses AVX2, FMA and F16C intrinsics in a translation unit built without those flags. MSVC
 // accepts the intrinsics in any function and needs no marking.
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) || !BASALT_HOST_X86
 #define BASALT_TARGET_AVX2_FMA_F16C
 #else
 #define BASALT_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
@@ -32,9 +41,14 @@ inline constexpr bool kPreferMemberwiseVectorAssignment = true;
 inline constexpr bool kPreferMemberwiseVectorAssignment = false;
 #endif
 
-/// CPUID leaf `leaf`, subleaf `sub`: r[0..3] = EAX, EBX, ECX, EDX.
+/// CPUID leaf `leaf`, subleaf `sub`: r[0..3] = EAX, EBX, ECX, EDX. All zero off x86, which every caller reads as
+/// "no such leaf", so each vector-extension probe answers no.
 inline void cpuid(unsigned leaf, unsigned sub, unsigned (&r)[4]) {
-#if defined(_MSC_VER)
+#if !BASALT_HOST_X86
+    (void) leaf;
+    (void) sub;
+    for (int i = 0; i < 4; ++i) r[i] = 0;
+#elif defined(_MSC_VER)
     int x[4];
     __cpuidex(x, (int) leaf, (int) sub);
     for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
@@ -45,7 +59,9 @@ inline void cpuid(unsigned leaf, unsigned sub, unsigned (&r)[4]) {
 
 /// XCR0, which says which register state the OS saves (read only after CPUID reports OSXSAVE).
 inline unsigned long long xgetbv0() {
-#if defined(_MSC_VER)
+#if !BASALT_HOST_X86
+    return 0;
+#elif defined(_MSC_VER)
     return _xgetbv(0);
 #else
     unsigned lo = 0, hi = 0;
@@ -65,10 +81,31 @@ inline int ctz32(unsigned m) {
 #endif
 }
 
-/// One iteration of a spin wait: yields the pipeline to the core's SMT sibling. A no-op off x86.
+/// One iteration of a spin wait: yields the pipeline to the core's SMT sibling (x86 `pause`, aarch64 `yield`).
 inline void cpu_relax() {
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+#if BASALT_HOST_X86
     _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
+/// Orders this thread's earlier stores before its later ones as another core, or a device reading the memory, sees
+/// them (x86 `sfence`, aarch64 `dmb ishst`): the last step before the flag that says a buffer is written.
+inline void store_fence() {
+#if BASALT_HOST_X86
+    _mm_sfence();
+#elif defined(__aarch64__)
+    __asm__ volatile("dmb ishst" ::: "memory");
+#endif
+}
+
+/// Asks for the cache line at `p` ahead of its use, into the second-level cache.
+inline void prefetch_l2(const void* p) {
+#if BASALT_HOST_X86
+    _mm_prefetch((const char*) p, _MM_HINT_T1);
+#else
+    __builtin_prefetch(p, 0, 2);
 #endif
 }
 
@@ -84,7 +121,9 @@ inline float f16_round(float x) {
 
 /// Whether this CPU, and the OS saving its AVX-512 state, can run AVX512_BF16 with AVX512BW.
 inline bool cpu_has_avx512_bf16() {
-#if defined(_MSC_VER)
+#if !BASALT_HOST_X86
+    return false;
+#elif defined(_MSC_VER)
     // The same readings GCC's run-time probe takes: the OS has to save the AVX-512 state, and leaf 7 subleaf 0
     // names AVX512BW (EBX bit 30) and AVX512_BF16 (ECX bit 5).
     unsigned r[4];

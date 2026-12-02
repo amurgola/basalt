@@ -11,10 +11,11 @@
 
 namespace basalt {
 
-/// Whether the engine has kernels for compute capability major.minor in some build: 12.0 (Blackwell), 8.9 (Ada) and
-/// 8.6 (Ampere). Whether this build holds them is build_has_arch's question.
+/// Whether the engine has kernels for compute capability major.minor in some build: 12.0 and 12.1 (Blackwell; 12.1 is
+/// the integrated one of an arm64 machine, which takes the 12.0 code built for its own number:
+/// -DCMAKE_CUDA_ARCHITECTURES=121), 8.9 (Ada) and 8.6 (Ampere). Whether this build holds them is build_has_arch's question.
 inline bool arch_supported(int major, int minor) {
-    return (major == 12 && minor == 0) || (major == 8 && (minor == 9 || minor == 6));
+    return (major == 12 && (minor == 0 || minor == 1)) || (major == 8 && (minor == 9 || minor == 6));
 }
 
 /// Whether the comma-separated architecture list `list` ("120,89"; a suffix such as "a" or "-real" after the number is

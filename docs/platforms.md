@@ -8,6 +8,9 @@ build that holds that card's code ([an Ada card](configuration/gpus.md#an-ada-sm
 [an Ampere card](configuration/gpus.md#an-ampere-sm_86-card), [Ada port notes](../ADA_PORT_NOTES.md)); every other
 architecture is refused.
 
+This fork also builds on Linux arm64 for compute capability 12.1, the integrated Blackwell of an arm64 machine
+([Linux arm64](#linux-arm64)).
+
 | | Linux | Windows |
 | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 |
@@ -16,7 +19,7 @@ architecture is refused.
 
 ## Release archives
 
-Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz` and `basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
+Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` and `basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
 `basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
@@ -35,6 +38,28 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 On Windows: `py -3 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
 model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
 reads the archive's `data/bench`.
+
+## Linux arm64
+
+A build for an arm64 (aarch64) Linux machine whose GPU reports compute capability 12.1:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121
+cmake --build build -j
+```
+
+`121` is the 12.0 code built for 12.1: a 12.1 card refuses a 12.0 build's architecture-specific kernels, so a build
+names it, and the engine refuses a card its build has no code for. Each release carries `basalt-vX.Y.Z-linux-arm64.tar.gz`
+with this build; it needs the same driver, CUDA 13 runtime libraries and Python environment as the x64 archives.
+
+- **Models:** the dense model (Qwen3.8-27B) runs. A mixture-of-experts pack does not load: the CPU row kernels are AVX2 and
+  AVX-512 files that an arm64 build leaves out, and an expert layout asks for each format's CPU dot product.
+- **Memory:** the card computes out of system RAM, so the weights and the page-locked embedding come from the same memory,
+  and the free VRAM the engine reads falls as the page cache grows.
+- **Numerics:** host code is compiled with `-ffp-contract=off`, so a multiply and an add round as they do on x86-64; with
+  it the kernel parity tests match their x86-64 references.
+- **Not measured:** quality (PPL, KLD), images and video, `--idle-sleep`, `--parallel` above 1. `video_test`'s decoded-pixel
+  sums and `suspendable_test` fail on the machine this was brought up on.
 
 ## Container image
 

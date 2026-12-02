@@ -4,6 +4,23 @@
 
 get_filename_component(BASALT_CMAKE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
+# The CPU row kernels and the CPU vision products are AVX2 / AVX-512 files. On a host that is not x86-64 (aarch64)
+# those files are left out and portable ones stand in (src/kernels/cpu/unsupported_host.cpp,
+# src/vision/gemm_cpu_generic.cpp), so what runs there is what computes on the GPU.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
+  set(BASALT_HOST_X86 TRUE)
+else()
+  set(BASALT_HOST_X86 FALSE)
+  message(STATUS "basalt: host ${CMAKE_SYSTEM_PROCESSOR} is not x86-64: no CPU row kernels (experts stay on a GPU)")
+  # Host float code rounds as the x86-64 build's does. There a multiply and an add stay two rounded operations (the
+  # baseline has no fused multiply-add, and only the kernel files get -mfma); aarch64 has the fused instruction in its
+  # baseline and GCC and Clang would contract every a*b+c into it, which moves the last bit of the quantizers, the
+  # sampler and every test's reference. Device code is nvcc's and is not touched.
+  if(NOT MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
+  endif()
+endif()
+
 # Warnings live on an INTERFACE target the project's own C++ code links, NOT in add_compile_options: applied
 # globally they would also hit the extracted ggml C and CUDA sources, whose warnings are not this project's to fix.
 # The flags are guarded by COMPILE_LANGUAGE:CXX so nvcc never receives them as inputs, and by the compiler id:

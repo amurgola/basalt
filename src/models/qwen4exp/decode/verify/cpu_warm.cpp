@@ -13,10 +13,49 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
-#include <immintrin.h>
 
 namespace basalt::core::verify_detail {
 
+#if !BASALT_HOST_X86
+// layer `c.layer`'s router rows [e0, e1) on the job's tokens. The AVX2 routine below in plain C++ for a host that is
+// not x86-64: the same eight lanes per token, each the two adjacent products of the low nibbles plus those of the
+// high ones, one fused multiply-add per block, and the lanes added in the order its horizontal sum adds them.
+void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+    const int NB = c.n_embd / 32, pt = c.n_tok;
+    const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
+    const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
+    for (int e = e0; e < e1; ++e) {
+        if (stop.load(std::memory_order_relaxed)) return;
+        float acc[basalt::kernels::kVerifyMaxT][8] = {};
+        const uint8_t* row = R + (size_t) e * (c.n_embd / 2);
+        for (int b = 0; b < NB; ++b) {
+            int wl[16], wh[16];
+            for (int i = 0; i < 16; ++i) {
+                wl[i] = (int) (row[b * 16 + i] & 0x0f) - 8;
+                wh[i] = (int) (row[b * 16 + i] >> 4) - 8;
+            }
+            const float sw = S[(size_t) e * NB + b];
+            for (int t = 0; t < pt; ++t) {
+                const uint8_t* blk = c.xq + ((size_t) t * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
+                _Float16 dh;
+                std::memcpy(&dh, blk, 2);
+                const int8_t* x = (const int8_t*) (blk + 4);
+                const float scale = sw * (float) dh;
+                for (int l = 0; l < 8; ++l) {
+                    const int p = wl[2 * l] * x[2 * l] + wl[2 * l + 1] * x[2 * l + 1] +
+                                  wh[2 * l] * x[16 + 2 * l] + wh[2 * l + 1] * x[16 + 2 * l + 1];
+                    acc[t][l] = std::fma((float) p, scale, acc[t][l]);
+                }
+            }
+        }
+        for (int t = 0; t < pt; ++t) {
+            const float* v = acc[t];
+            const float a0 = v[0] + v[4], a1 = v[1] + v[5], a2 = v[2] + v[6], a3 = v[3] + v[7];
+            c.logits[(size_t) t * c.n_expert + e] = (a0 + a2) + (a1 + a3);
+        }
+    }
+}
+#else
 // layer `c.layer`'s router rows [e0, e1) on the job's tokens
 BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     const int NB = c.n_embd / 32, pt = c.n_tok;
@@ -53,6 +92,7 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
         }
     }
 }
+#endif
 
 // every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
 void warm_select(CpuWarm& c) {
@@ -94,7 +134,7 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     } else {
         while (c.ready.load(std::memory_order_acquire) == 0) {
             if (stop.load(std::memory_order_relaxed)) return;
-            _mm_pause();
+            basalt::platform::cpu_relax();
         }
     }
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down

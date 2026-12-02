@@ -1,8 +1,9 @@
 name: release
 
 # A published release gets one archive per platform, built from the release's tag and attached to it.
-# This fork's archives carry both older-card options (three architectures: 120, 89 and 86), so an RTX 40 or RTX 30
-# series card can be the only card, the main card or a second card.
+# This fork's x64 archives carry both older-card options (three architectures: 120, 89 and 86), so an RTX 40 or RTX 30
+# series card can be the only card, the main card or a second card. The linux-arm64 archive is built for compute
+# capability 12.1 alone, the integrated Blackwell of an arm64 machine (docs/platforms.md).
 # workflow_dispatch rebuilds the archives of an existing release (`tag` is its tag, e.g. v0.3.1).
 # Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`).
 on:
@@ -34,8 +35,13 @@ jobs:
         include:
           - os: ubuntu-24.04
             platform: linux-x64
+            archs: -DCMAKE_CUDA_ARCHITECTURES=120 -DPEER_ADA=ON -DPEER_AMPERE=ON
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            archs: -DCMAKE_CUDA_ARCHITECTURES=121
           - os: windows-2022
             platform: windows-x64
+            archs: -DCMAKE_CUDA_ARCHITECTURES=120 -DPEER_ADA=ON -DPEER_AMPERE=ON
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     defaults:
@@ -62,9 +68,7 @@ jobs:
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
-          -DCMAKE_CUDA_ARCHITECTURES=120
-          -DPEER_ADA=ON
-          -DPEER_AMPERE=ON
+          ${{ matrix.archs }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache

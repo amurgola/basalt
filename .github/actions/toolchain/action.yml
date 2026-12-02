@@ -16,7 +16,9 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+        # NVIDIA's repository for an arm64 server is "sbsa"
+        case "$(uname -m)" in aarch64) cuda_repo=sbsa ;; *) cuda_repo=x86_64 ;; esac
+        wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/$cuda_repo/cuda-keyring_1.1-1_all.deb"
         sudo dpkg -i cuda-keyring_1.1-1_all.deb
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends ninja-build \

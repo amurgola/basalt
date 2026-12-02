@@ -30,11 +30,17 @@ add_library(vision_core STATIC
   ${VISION_ROOT}/src/vision/video.cpp
   ${VISION_ROOT}/src/vision/mrope_positions.cpp
   ${VISION_ROOT}/src/vision/mmproj.cpp
-  ${VISION_ROOT}/src/vision/encoder_cpu.cpp
-  ${VISION_ROOT}/src/vision/gemm_cpu.cpp
-  ${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp)
+  ${VISION_ROOT}/src/vision/encoder_cpu.cpp)
+# the encoder's CPU products: the AVX2 and AVX-512 BF16 files on x86-64, the plain C++ file on another host
+if(BASALT_HOST_X86)
+  target_sources(vision_core PRIVATE ${VISION_ROOT}/src/vision/gemm_cpu.cpp ${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp)
+else()
+  target_sources(vision_core PRIVATE ${VISION_ROOT}/src/vision/gemm_cpu_generic.cpp)
+endif()
 target_include_directories(vision_core PUBLIC ${VISION_ROOT}/include PRIVATE ${VISION_ROOT}/src/vision)
-if(MSVC)
+if(NOT BASALT_HOST_X86)
+  # nothing to flag
+elseif(MSVC)
   # /arch: selects the baseline; the intrinsics used below are available to a function that uses them either way.
   set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   # the AVX-512 BF16 file is only called after a run-time CPU check
