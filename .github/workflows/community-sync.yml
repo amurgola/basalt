@@ -20,7 +20,8 @@ concurrency:
 
 jobs:
   sync:
-    if: github.ref == 'refs/heads/main'
+    # the table is upstream's: a fork has neither its secrets nor its landing page
+    if: github.ref == 'refs/heads/main' && github.repository == 'jesdga95/basalt'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

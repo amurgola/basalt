@@ -17,6 +17,8 @@ permissions:
 
 jobs:
   announce:
+    # the Discord is upstream's: a fork's release is not announced there
+    if: github.repository == 'jesdga95/basalt'
     runs-on: ubuntu-24.04
     steps:
       - name: Post to Discord
