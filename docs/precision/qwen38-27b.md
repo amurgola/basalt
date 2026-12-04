@@ -130,7 +130,7 @@ tail reaches the end of the instructions before them.
 Cost, same cards, a cold one-shot read of 730 tokens: 0.93 s with N 0, 1.06 s with 64, 1.37 s with 256, 1.97 s with the
 whole prompt in windows. A window of 16 prompt rows takes about 27 ms there, about 580 tokens a second against 1,620 to
 1,800 for chunks. Decode is not touched. Not measured: an RTX 5090, a single card, prompts longer than 734 tokens, the
-MTP drafter, `--parallel` above 1.
+MTP drafter, more than one slot.
 
 ## Two cards
 

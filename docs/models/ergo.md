@@ -233,7 +233,7 @@ The attention caches are fp16 by position for every layer: 256 KiB a position, 2
 ## Limits
 
 - Two cards at most (`gpu-mode peer`); `split` is refused.
-- One conversation (`--parallel 1`).
+- One conversation at a time.
 - No drafter, no images, no saved conversations: a conversation that is evicted is read again.
 - No CPU expert path: an expert in RAM is copied to the card to be computed.
 - A request that is cancelled while the prompt is read ends at the chunk's end, which can be a minute or two away.

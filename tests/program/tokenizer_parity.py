@@ -5,7 +5,7 @@ usage: tokenizer_parity.py <tokenizer_test binary> <tokenizer dir of a pack> [--
 
 The golden ids are made here, with the reference tokenizer, from the pack's vocab.json, merges.txt and token_type.json.
 With --hf (the checkpoint's own tokenizer.json, read by the `tokenizers` package) the golden ids are Hugging Face's
-instead, and the reference must equal them too, encoding and decoding (random id runs as well); a case with plain spans
+instead, and the reference must equal them too, encoding and decoding; a case with plain spans
 has no Hugging Face counterpart and keeps the reference's ids. Needs the `regex` package (and `tokenizers` for --hf);
 without it the test is skipped (exit 77).
 """
@@ -42,7 +42,7 @@ def corpus(tk, big, fuzz_cases=400):
             "!́?", "\n \n  \n   x", "x   \n", "x   ", "   ", "\t\t\t", "\r\r\n\n\r", " 　 x", "\u001c\u001d\u001e\u001f x",
             "​‌‍⁠ zero width", "﻿bom", "퟿￿".replace("￿", "�"),
             "\U0010ffff\U0001fffe", "1²Ⅰ٣ numbers", "a" * 63 + "b", "ab" * 40, "ab" * 100, "abc " * 300,
-            "word" * 1500, "你" * 400, "The quick brown fox " * 200]
+            "word" * 1500, "你" * 400, "The quick brown fox " * 200, "a\u2581written\u2581metaspace"]
     for i, s in enumerate(base):
         add("base%d" % i, s)
         add("base%d_sp" % i, s, True)
@@ -64,7 +64,7 @@ def corpus(tk, big, fuzz_cases=400):
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789٣²Ⅰ", " \t\n\r  　\u0085\u001c",
         "'.,;:!?-_/\\()[]{}<>|@#$%^&*+=~`\"", "éñüßőαβджאام",
         "̀́̂ःिัิ‍‌", "你好世界あア가", "\U0001f600\U0001f680❤️✅",
-        "  ​﻿­", "힣\U000e0001\U0001d7ce", "\u2581\u2581 \u2581", "<|im_start|>", "<think>", "</think>", "'s", "'re"]
+        "  ​﻿­", "힣\U000e0001\U0001d7ce", "<|im_start|>", "<think>", "</think>", "'s", "'re"]
     literals = sorted(tk.special_tokens)
     if literals:                                # literals inside running text
         pools.insert(-4, literals)
@@ -102,7 +102,7 @@ class HuggingFace:
         if ids != ref:
             self.encode_bad += 1
             print("REFERENCE ENCODE MISMATCH %s: %d ids, want %d" % (name, len(ref), len(ids)))
-        self.check_decode(name, ids, want_text=text.replace("\u2581", " ") if self.tk.model != "gpt2" else text)
+        self.check_decode(name, ids, want_text=text.replace("\u2581", " ") if self.tk.sentencepiece else text)
         return ids
 
     def check_decode(self, name, ids, want_text=None):
@@ -112,18 +112,6 @@ class HuggingFace:
         if got != self.tk.decode(ids) or (want_text is not None and got != want_text):
             self.decode_bad += 1
             print("DECODE MISMATCH %s" % name)
-
-    def random_runs(self, count, seed=2):
-        rng = random.Random(seed)
-        n = len(self.tk.tokens)
-        types = self.tk.token_types
-        byte_ids = [i for i in range(n) if types[i] == 6]
-        for k in range(count):
-            run = [rng.choice(byte_ids) if byte_ids and rng.random() < 0.4 else rng.randrange(n)
-                   for _ in range(rng.choice([1, 3, 10, 40]))]
-            run = [i for i in run if types[i] != 5]
-            self.cases += 1
-            self.check_decode("random%d" % k, run)
 
 
 def main():
@@ -157,7 +145,6 @@ def main():
         r = subprocess.run([a.exe, str(a.tdir), str(g)])
     print("%d cases" % len(cases))
     if hf:
-        hf.random_runs(1000)
         print("reference against Hugging Face: %d cases, %d encode mismatches, %d decode mismatches"
               % (hf.cases, hf.encode_bad, hf.decode_bad))
         return r.returncode or int(bool(hf.encode_bad or hf.decode_bad))

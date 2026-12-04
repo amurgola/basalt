@@ -1,6 +1,6 @@
 // include/basalt/models/qwen4exp/kernels/hc_read_ada.hpp - the hyper-connection read on compute capability 8.9 as one persistent kernel.
 //
-// The outputs of hc8_gr_read_multi (the norm, down and up kernels of hc8_gr.cu), bit for bit, on one CTA per SM.  Each
+// The outputs of hc8_gr_read_unclustered (the norm, down and up kernels of hc8_gr_unclustered.cu), bit for bit, on one CTA per SM.  Each
 // CTA holds a slice of the columns of w_norm and of the tokens' rows in shared memory and walks its share of the down
 // rows over them, so an SM reads only that slice; the sums meet in global memory.
 #pragma once

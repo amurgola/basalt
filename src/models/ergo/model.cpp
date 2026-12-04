@@ -144,7 +144,7 @@ model::Result ErgoModel::plan_tensor(const std::string& name, const TensorRef& t
 model::Result ErgoModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                               std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "ergo: no model path"};
-    if (req.sessions > 1) return {model::Status::Error, "ergo: one conversation at a time (--parallel 1)"};
+    if (req.sessions > 1) return {model::Status::Error, "ergo: one conversation at a time"};
     std::string err;
     path_ = req.paths.front();
     flags_ = req;

@@ -93,7 +93,7 @@ struct Draws {
     }
 };
 
-int main() {
+int run_grammar_guard_test() {
     set_test_tool_form();
     control_think_tags_and_byte_tokens();
     const PackVocab pv = load();

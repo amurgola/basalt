@@ -64,7 +64,7 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 
 A part that still does not fit its card is refused with the numbers (what it needs, what is free); lower that card's `gpu-share`,
-`max-context`, `max-running` or `parallel`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
+`max-context` or `max-running`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
 not fit moves layers onto a card with room before the refusal. A peer that would hold nothing (the main card holds every expert,
 or its room is gone) is refused too, with `use gpu 0`.
 
@@ -124,7 +124,7 @@ model's experts or caches.
   first card's state back and runs the window again, so the text is the same either way (`pipelined windows: N launched, M held` per
   request).
 - **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
-  including with `--parallel N`. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
+  including with several slots. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
   per-layer expert VRAM residency and can beat `peer` on decode; on strongly asymmetric pairs (such as a 32 GB main card with a 16 GB
   second card) or where one card already holds most experts, `peer` (or one card) stays faster because the slower card paces the
   split ([Hy4-flash](../models/hy4-flash.md#cards)).
@@ -187,6 +187,12 @@ E4M3 conversion nor E4M3 tensor cores:
   8.9's E4M3 tensor cores give. Every later operation is the same, so an Ampere card's prompt rows are an Ada card's bits.
 - The FP8 prompt product (`fp8_gemm`) decodes its codes in software before the same f16 product.
 
+Both older generations lack thread-block clusters (they start at compute capability 9.0), so the 8-bit hyper-connection
+read runs there as three kernels (`hc8_gr_unclustered.cu`: norm, down, up, a tile of 8 tokens at a time) in place of
+0.6.2's cluster pair; `hc8_gr_read_multi` picks by the card. The persistent 8.9 kernels (`hc_read_ada`,
+`hc_fused_ada`, `mid_chain_ada`) are built at Flash-Next's widths: a model of another width (Qwen4-35B-A3B, 2,048)
+takes the general kernels on an older card.
+
 Measured on one RTX 3090 on Windows (24 GB, a PCIe 4.0 x2 slot, the `"120;89;86"` binary, CUDA 13.0):
 
 - GPU tests on the card alone: every test passes except the five that fail on an RTX 4090 too (`file_expert_repin_test`,
@@ -224,6 +230,27 @@ Measured on one RTX 3090 on Windows (24 GB, a PCIe 4.0 x2 slot, the `"120;89;86"
   reason (`the model stays awake (RAM: 4411 MiB free, 31088 MiB of GPU state to hold and 8192 MiB to keep)`).
 - Not run: an Ampere main card with a Blackwell tier, `split` over unlike cards, `peer` on two older cards with enough
   RAM, the Hy4-flash and DeepSeek packs on 8.6 (their kernel tests pass), a pack with F8_E4M3 projections, and Linux.
+
+0.6.2 of this fork, one RTX 3090 on Linux (the `"120;89;86"` binary, CUDA 13.5, 8,192 context, each model alone on the
+card, 2026-12-04):
+
+- Qwen4-35B-A3B (NVFP4 pack): 18.9 GiB on the card and 0.5 GiB of RAM, loaded in 4.6 s, every expert resident. Decode
+  238 tok/s with the drafter on a chat prompt (84% of drafts accepted); a 2,255-token prompt and its 141-token answer
+  took 1.6 s, the follow-up turn read 23 new tokens beside 2,395 cached ones, two requests ran at once, a tool
+  call came back well formed, and with `--vision dynamic` it named the shapes and colours of an image.
+- Qwen3.8-27B (NVFP4 pack): decode 88 to 148 tok/s, a 2,285-token prompt and a 195-token answer in 4.3 s;
+  `POST /v1/sleep` took the card from 20.6 to 1.8 GiB and the next request woke it in 3.7 s with a correct reply.
+- Flash-Next (a Q4_K_M pack): 21.3 GiB on the card and 57.8 GiB of RAM, decode 51 tok/s, two requests at once, a tool
+  call. Hy4-flash (NVFP4): 7.2 GiB on the card and 78.2 GiB of RAM, decode 30 tok/s.
+- Ergo's test pack: every layer's dump is the bits of the 0.5.7 build on the same card.
+- GPU tests on the card: 164 of 202 pass. Six that passed with 0.5.7 fail and are open: `dec_gdn_parity`
+  (its new split case is refused: `dec_gdn_rec_split: invalid arguments`), `qsa_seg_parity` (a window of two
+  sequences differs from one sequence in a few scores), `window_gemm_parity` (`norm_pack` against the two-step form),
+  `native_grouped_parity_glue`, `gdn_head_split_parity` and `dense_ops_parity`'s old baseline at 32 value heads. The
+  models above answered correctly all the same; a card of 8.9 was not run.
+- Not run on an older card: Inkling 2 Mini with 0.6.2 (`inkling2_experts_parity` stops in a kernel launch on 8.6),
+  DeepSeek, and the models new since 0.5.7 (Qwen3.6-35B-A3B, ERNIE-5.5-Flash, Gemma 4, GLM-5.3-Flash: GLM's kernel
+  tests ask for 12.0 or 8.9). In-engine sleep of a mixture-of-experts model needs the driver's process checkpoint.
 
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
 welcome ([community](../community.md)).

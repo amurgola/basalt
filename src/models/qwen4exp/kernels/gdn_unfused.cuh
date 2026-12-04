@@ -107,7 +107,8 @@ __device__ __forceinline__ void ab_rows_unrolled(int blk, int tid, const float* 
 }
 
 // value head `head`'s recurrence over n tokens from `state` (written back when `write`), the gated RMS norm into y;
-// S * RG threads: column col of row group rg
+// S * RG threads: column col of row group rg.  SILU: the output gate is silu(z), else sigmoid(z)
+template <bool SILU = false>
 __device__ __forceinline__ void step_norm_head(int head, int col, int rg, float* __restrict__ state,
                                                const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
                                                const float* __restrict__ beta, const float* __restrict__ z,
@@ -168,7 +169,7 @@ __device__ __forceinline__ void step_norm_head(int head, int col, int rg, float*
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * value_dim + head * S + col];
-            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (SILU ? zz / (1.0f + __expf(-zz)) : 1.0f / (1.0f + __expf(-zz)));
         }
     }
     if (write && n > 0) {
