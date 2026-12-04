@@ -28,7 +28,6 @@ OWN_TOKENS = ("<|endoftext|>", "<|message_user|>", HEADER, "<|message_system|>",
               END_TURN, THINK, END, TOOL_ERROR, "<|content_xml|>", "<|begin_of_text|>", TOOL_JSON, TOOL_TEXT, IMAGE_PAD)
 MARK0 = 0xF2400                         # the marks of the dialect's own tokens while a message is rendered
 MAX_EFFORT = 0.99
-_NAME = re.compile(r'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")')   # a call object's own name, first key
 
 
 class _Blocks:
@@ -41,13 +40,7 @@ class _Blocks:
         self.buf = ""
         self.stream_tools = stream_tools
         self.calls = bool(tools)        # no tools offered (none in the request, or tool_choice "none"): no calls
-        self.call: ToolCall | None = None
-        self.head = ""                  # the call's `{"name":...,"args":` prefix, once read
-        self.raw = ""                   # the call's JSON so far
-        self.streamed = 0               # characters of its arguments already streamed
-        self.json = frontend.JsonPrefix()   # the arguments read: up to where they can be closed
-        self.fed = 0                    # characters of the arguments fed to it
-        self.started = False            # its "tool_start" sent (a call with no name in its header waits for its JSON's)
+        self.call: frontend.JsonCall | None = None   # the call being read (no name in its header: its JSON's)
 
     # ------------------------------------------------------------------ a block's text
     def _text(self, out: list, kind: str) -> bool:
@@ -129,46 +122,9 @@ class _Blocks:
             out.append(Event("content", TOOL_JSON))
             self.state = "literal_call"
             return
-        self.call = ToolCall(name=name, arguments={})
-        self.state, self.head, self.raw, self.streamed, self.started = "call", "", "", 0, False
-        self.json, self.fed = frontend.JsonPrefix(), 0
-        self._start(out)
-
-    def _start(self, out: list) -> None:
-        """Sends "tool_start" once the call has a name: its header's, or the one its JSON opens with."""
-        if self.started or not self.stream_tools:
-            return
-        if not self.call.name:
-            m = _NAME.match(self.raw)
-            if not m:
-                return
-            try:
-                self.call.name = json.loads(m.group(1))
-            except ValueError:
-                return
-        self.started = True
-        out.append(Event("tool_start", call=self.call))
-
-    def _args_text(self) -> str | None:
-        """The arguments' JSON text read so far, once the `{"name":...,"args":` prefix has passed."""
-        if not self.head:
-            i = self.raw.find('"args":')
-            if i < 0:
-                return None
-            self.head = self.raw[:i + len('"args":')]
-        return self.raw[len(self.head):]
-
-    def _stream_args(self, out: list) -> None:
-        """Streams the arguments up to where they can be closed into valid JSON (the call object's own closing brace
-        and the whitespace around the arguments stay out)."""
-        args = self._args_text()
-        if args is None:
-            return
-        self.json.feed(args[self.fed:])
-        self.fed = len(args)
-        if self.started and self.json.safe > self.streamed:
-            out.append(Event("tool_args", args[self.streamed:self.json.safe], call=self.call))
-            self.streamed = self.json.safe
+        self.call = frontend.JsonCall(name, "args", self.stream_tools)
+        self.state = "call"
+        self.call.start(out)
 
     def _call(self, out: list) -> bool:
         end = self.buf.find(END)
@@ -181,45 +137,14 @@ class _Blocks:
             if end >= 0:
                 self.state = "between"
             return end >= 0
-        self.raw += take
-        self._start(out)
-        self._stream_args(out)
+        self.call.add(take, out)
         if end < 0:
             return False
-        self._end_call(out)
+        if not self.call.end(out):      # a marker whose JSON names no function: text
+            out.append(Event("content", TOOL_JSON + self.call.raw))
+        self.call = None
         self.state = "between"
         return True
-
-    def _end_call(self, out: list) -> None:
-        try:
-            obj = json.loads(self.raw)
-        except ValueError:
-            obj = None
-        name = obj.get("name") if isinstance(obj, dict) and isinstance(obj.get("name"), str) else ""
-        name = name or self.call.name
-        args = obj.get("args", {}) if isinstance(obj, dict) else {}
-        if not isinstance(args, dict):
-            args = {}
-        if not name or (not self.call.name and not isinstance(obj, dict)):
-            out.append(Event("content", TOOL_JSON + self.raw))      # a marker whose JSON names no function: text
-            self.call = None
-            return
-        self.call.name = name
-        if self.stream_tools and not self.started:      # the name came with the end: the call is told whole
-            self.started = True
-            out.append(Event("tool_start", call=self.call))
-            out.append(Event("tool_args", json.dumps(args, ensure_ascii=False, separators=(",", ":")), call=self.call))
-        out.append(Event("tool_call", call=ToolCall(name=name, arguments=args, id=self.call.id)))
-        self.call = None
-
-    def _whole(self) -> bool:
-        """The call's JSON parses whole: a name and an object of arguments."""
-        try:
-            obj = json.loads(self.raw)
-        except ValueError:
-            return False
-        return isinstance(obj, dict) and isinstance(obj.get("args"), dict) \
-            and bool(obj.get("name") if isinstance(obj.get("name"), str) else self.call.name)
 
     # ------------------------------------------------------------------ interface
     def feed(self, delta: str) -> list[Event]:
@@ -244,17 +169,8 @@ class _Blocks:
         out: list[Event] = []
         if self.state == "call":
             pending, self.buf = self.buf, ""    # at most the start of an end marker: not the call's
-            if self._whole():           # the JSON is whole, only the block's end is missing: still a call
-                self._start(out)
-                self._stream_args(out)
-                self._end_call(out)
-            elif self.stream_tools and self.call is not None and self.started:
-                self._stream_args(out)
-                close = self.json.closer if self.streamed else "{}"
-                if close:
-                    out.append(Event("tool_args", close, call=self.call))
-            elif not self.call.name and not self.started:
-                out.append(Event("content", TOOL_JSON + self.raw + pending))
+            if not self.call.cut_off(out):
+                out.append(Event("content", TOOL_JSON + self.call.raw + pending))
             self.call = None
         elif self.state == "name":
             if self.buf.strip():

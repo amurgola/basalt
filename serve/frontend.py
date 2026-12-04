@@ -1038,6 +1038,113 @@ class JsonPrefix:
                 i += 1
 
 
+class JsonCall:
+    """One tool call written as a JSON object `{"name": NAME, KEY: {...}}`, read as it streams: "tool_start" once its
+    name is known (given by the caller, or the object's first key), the arguments under KEY streamed up to where they
+    can be closed into valid JSON, and "tool_call" at its end. `raw` is the object's text so far."""
+
+    _NAME = re.compile(r'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+    def __init__(self, name: str, args_key: str, stream_tools: bool):
+        self.call = ToolCall(name=name, arguments={})
+        self.args_key = args_key
+        self._key = re.compile(r'"%s"\s*:' % re.escape(args_key))
+        self.stream_tools = stream_tools
+        self.raw = ""
+        self.head = ""                  # the `{"name":...,KEY:` prefix, once read
+        self.streamed = 0               # characters of the arguments already streamed
+        self.json = JsonPrefix()        # the arguments read: up to where they can be closed
+        self.fed = 0                    # characters of the arguments fed to it
+        self.started = False            # its "tool_start" sent
+
+    def add(self, text: str, out: list) -> None:
+        self.raw += text
+        self.start(out)
+        self._stream_args(out)
+
+    def start(self, out: list) -> None:
+        """Sends "tool_start" once the call has a name."""
+        if self.started or not self.stream_tools:
+            return
+        if not self.call.name:
+            m = self._NAME.match(self.raw)
+            if not m:
+                return
+            try:
+                self.call.name = json.loads(m.group(1))
+            except ValueError:
+                return
+        self.started = True
+        out.append(Event("tool_start", call=self.call))
+
+    def _args_text(self) -> str | None:
+        if not self.head:
+            m = self._key.search(self.raw)
+            if m is None:
+                return None
+            self.head = self.raw[:m.end()]
+        return self.raw[len(self.head):]
+
+    def _stream_args(self, out: list) -> None:
+        """The arguments up to where they can be closed (the object's own closing brace and the whitespace around the
+        arguments stay out)."""
+        args = self._args_text()
+        if args is None:
+            return
+        self.json.feed(args[self.fed:])
+        self.fed = len(args)
+        if self.started and self.json.safe > self.streamed:
+            out.append(Event("tool_args", args[self.streamed:self.json.safe], call=self.call))
+            self.streamed = self.json.safe
+
+    def whole(self) -> bool:
+        """The object parses whole: a name and an object of arguments."""
+        try:
+            obj = json.loads(self.raw)
+        except ValueError:
+            return False
+        return isinstance(obj, dict) and isinstance(obj.get(self.args_key), dict) \
+            and bool(obj.get("name") if isinstance(obj.get("name"), str) else self.call.name)
+
+    def end(self, out: list) -> bool:
+        """The call's end: "tool_call" (and the whole call streamed, when its name came only now). False when the text
+        names no function: it was not a call, and the caller passes it on as text."""
+        try:
+            obj = json.loads(self.raw)
+        except ValueError:
+            obj = None
+        name = obj.get("name") if isinstance(obj, dict) and isinstance(obj.get("name"), str) else ""
+        name = name or self.call.name
+        args = obj.get(self.args_key, {}) if isinstance(obj, dict) else {}
+        if not isinstance(args, dict):
+            args = {}
+        if not name or (not self.call.name and not isinstance(obj, dict)):
+            return False
+        self.call.name = name
+        if self.stream_tools and not self.started:
+            self.started = True
+            out.append(Event("tool_start", call=self.call))
+            out.append(Event("tool_args", json.dumps(args, ensure_ascii=False, separators=(",", ":")), call=self.call))
+        out.append(Event("tool_call", call=ToolCall(name=name, arguments=args, id=self.call.id)))
+        return True
+
+    def cut_off(self, out: list) -> bool:
+        """Generation ended inside the call. A whole object is still a call; the arguments a started call streamed are
+        closed into valid JSON (a dangling key, separator or partial literal dropped). False when nothing was told of
+        it and it names no function: the caller passes it on as text."""
+        if self.whole():
+            self.start(out)
+            self._stream_args(out)
+            return self.end(out)
+        if self.stream_tools and self.started:
+            self._stream_args(out)
+            close = self.json.closer if self.streamed else "{}"
+            if close:
+                out.append(Event("tool_args", close, call=self.call))
+            return True
+        return bool(self.call.name or self.started)
+
+
 class CodeTracker:
     """What the answer text that has gone out leaves open: a code fence, the current line, the backticks of the current
     paragraph. A tag opening inside code is a quoted example, text."""
