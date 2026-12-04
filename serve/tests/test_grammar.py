@@ -310,7 +310,7 @@ class EngineStart(unittest.TestCase):
             cfg = {"engine_bin": str(eng), "args": ["--serve"], "log": None, "tokenizer": {n: (tokdir / n).read_bytes() for n in ("vocab.json", "merges.txt", "token_type.json")}}
             with mock.patch.object(sys, "argv", argv), \
                     mock.patch("serve.engine.modelfile.model_config", return_value=cfg), \
-                    mock.patch.dict(sys.modules, {"tokenizer": types.SimpleNamespace(Tokenizer=lambda *a, **k: ByteTokenizer())}), \
+                    mock.patch.dict(sys.modules, {"tokenizer": types.SimpleNamespace(Tokenizer=types.SimpleNamespace(from_pack_files=lambda files: ByteTokenizer()))}), \
                     mock.patch.object(server, "ProcessEngine", fake), \
                     mock.patch.object(server, "model_plan", return_value=ONE_CARD):
                 try:

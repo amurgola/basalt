@@ -1,10 +1,12 @@
-// src/program/tokenizer/bpe.cpp - the byte-level BPE: table load, special-token split, piece memo, merge loop.
+// src/program/tokenizer/bpe.cpp - the BPE: table load, special-token split, piece memo, merge loop.
 //
 // A token is known by its raw bytes (the GPT-2 byte alphabet undone at load). A merge is an id pair with a rank and the
-// id of the token it makes; a piece is merged by lowest rank first, the leftmost pair on a tie.
+// id of the token it makes; a piece is merged by lowest rank first, the leftmost pair on a tie. A byte-level piece starts
+// as its bytes, a SentencePiece-style one as its characters (one outside the vocabulary as its byte tokens).
 #include "basalt/program/tokenizer.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 
@@ -62,11 +64,33 @@ inline uint64_t hash_bytes(const char* p, size_t n) {
     return h ^ (h >> 29);
 }
 
+// the code point of the one UTF-8 character at p[0, n) and its length; 0 when p does not start with a whole character
+size_t utf8_char(const uint8_t* p, size_t n, uint32_t& cp) {
+    const uint8_t b = p[0];
+    const size_t len = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 0;
+    if (len == 0 || len > n) return 0;
+    cp = len == 1 ? b : b & (0x7F >> len);
+    for (size_t i = 1; i < len; ++i) {
+        if ((p[i] & 0xC0) != 0x80) return 0;
+        cp = (cp << 6) | (p[i] & 0x3F);
+    }
+    static const uint32_t kLeast[5] = {0, 0, 0x80, 0x800, 0x10000};
+    if (cp < kLeast[len] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    return len;
+}
+
+constexpr std::string_view kMetaspace = "\xE2\x96\x81";   // U+2581, a space to the SentencePiece-style BPE
+
 inline uint64_t pair_key(int32_t left, int32_t right) { return ((uint64_t) (uint32_t) left << 32) | (uint32_t) right; }
 
 inline size_t pair_slot(uint64_t key, uint64_t mask) { return (size_t) (((key * 0x9E3779B97F4A7C15ull) >> 24) & mask); }
 
 }  // namespace
+
+Tokenizer::Model Tokenizer::model_of(std::string_view tokenizer_json) {
+    return tokenizer_json.find("\"model\": \"sentencepiece_bpe\"") != std::string_view::npos ? Model::SentencePiece
+                                                                                           : Model::ByteLevel;
+}
 
 bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json,
                      std::string& err) {
@@ -77,6 +101,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     memo_used_ = 0;
     memo_keys_.clear();
     memo_ids_.clear();
+    char_id_.clear();
     std::fill(byte_id_, byte_id_ + 256, -1);
     (void) tokenizer::cpt_flag_table();   // built here, not on the first request
 
@@ -117,9 +142,18 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     by_bytes.reserve(entries.size() * 2);
     std::vector<Literal> literals_all;
     std::string bytes;
+    const bool sentencepiece = model_ == Model::SentencePiece;
     for (auto& [key, id] : entries) {
-        const bool pure = unspell(key, bytes);
         const int ty = (size_t) id < types.size() ? types[(size_t) id] : -1;
+        if (sentencepiece && ty == 6) {   // a byte token, <0xXX>: that byte, not a piece's start
+            const unsigned long b = key.size() == 6 ? std::strtoul(key.substr(3, 2).c_str(), nullptr, 16) : 256;
+            if (b > 255) { err = "vocab.json: byte token " + key + " is not <0xXX>"; return false; }
+            raw_[(size_t) id] = std::string(1, (char) b);
+            byte_id_[b] = (int32_t) id;
+            continue;
+        }
+        if (sentencepiece && ty == 5) continue;   // unused: no bytes
+        const bool pure = unspell(key, bytes);
         if (ty == 3 || ty == 4) {
             bytes = key;   // an added token keeps its literal text
             literals_all.push_back({key, (int32_t) id, ty == 3});
@@ -133,11 +167,21 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         auto [it, fresh] = by_bytes.try_emplace(std::string_view(raw_[id]), (int32_t) id);
         if (!fresh && have[id] == 2 && have[(size_t) it->second] != 2) it->second = (int32_t) id;
     }
-    for (int b = 0; b < 256; ++b) {
-        const char c = (char) b;
-        auto it = by_bytes.find(std::string_view(&c, 1));
-        if (it != by_bytes.end()) byte_id_[b] = it->second;
-    }
+    if (!sentencepiece)
+        for (int b = 0; b < 256; ++b) {
+            const char c = (char) b;
+            auto it = by_bytes.find(std::string_view(&c, 1));
+            if (it != by_bytes.end()) byte_id_[b] = it->second;
+        }
+    else if (std::find(byte_id_, byte_id_ + 256, -1) != byte_id_ + 256) {
+        err = "vocab.json: byte fallback without all 256 byte tokens";
+        return false;
+    } else   // the single characters a piece starts from
+        for (const auto& [bytes_of, id] : by_bytes) {
+            uint32_t cp = 0;
+            if (!bytes_of.empty() && utf8_char((const uint8_t*) bytes_of.data(), bytes_of.size(), cp) == bytes_of.size())
+                char_id_.emplace(cp, id);
+        }
     // ignore_merges: the entries a piece can be (a literal is split off before the pieces)
     if (ignore_merges_)
         for (const auto& [bytes_of, id] : by_bytes) {
@@ -225,14 +269,33 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& ou
         const auto it = whole_.find(std::string_view((const char*) p, n));
         if (it != whole_.end()) { out.push_back(it->second); return true; }
     }
-    sym_.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-        const int32_t id = byte_id_[p[i]];
-        if (id < 0) { err = "a byte has no token in the vocabulary"; return false; }
-        sym_[i] = id;
+    if (!piece_symbols(p, n, err)) return false;
+    merge_symbols(out);
+    return true;
+}
+
+bool Tokenizer::piece_symbols(const uint8_t* p, size_t n, std::string& err) {
+    sym_.clear();
+    for (size_t i = 0; i < n;) {
+        uint32_t cp = 0;
+        const size_t len = model_ == Model::SentencePiece ? utf8_char(p + i, n - i, cp) : 0;
+        if (len != 0) {
+            const auto it = char_id_.find(cp);
+            if (it != char_id_.end()) { sym_.push_back(it->second); i += len; continue; }
+        }
+        for (const size_t end = i + std::max<size_t>(len, 1); i < end; ++i) {   // the character's bytes
+            const int32_t id = byte_id_[p[i]];
+            if (id < 0) { err = "a byte has no token in the vocabulary"; return false; }
+            sym_.push_back(id);
+        }
     }
+    return true;
+}
+
+void Tokenizer::merge_symbols(std::vector<int32_t>& out) {
+    const size_t n = sym_.size();
     size_t count = n;
-    if (count == 1) { out.push_back(sym_[0]); return true; }
+    if (count <= 1) { out.insert(out.end(), sym_.begin(), sym_.end()); return; }
     if (count <= kScanMaxSymbols) {
         rank_.resize(count);
         const uint32_t kNone = 0xFFFFFFFFu;
@@ -258,7 +321,7 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& ou
             if (best > 0) rank_[best - 1] = find_merge(sym_[best - 1], sym_[best], r) >= 0 ? r : kNone;
         }
         out.insert(out.end(), sym_.begin(), sym_.begin() + (std::ptrdiff_t) count);
-        return true;
+        return;
     }
 
     // a long piece: a linked list of symbols and a min-heap of (rank, position); a stale entry is skipped
@@ -294,7 +357,6 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& ou
     }
     for (size_t i = 0; i < n; ++i)
         if (!dead[i]) out.push_back(sym_[i]);
-    return true;
 }
 
 void Tokenizer::memo_grow() {
@@ -310,6 +372,7 @@ void Tokenizer::memo_grow() {
 }
 
 bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err) {
+    ends_.clear();   // a rule appends its ends
     pretokenize_(text.data(), text.size(), ends_);
     size_t begin = 0;
     for (const size_t end : ends_) {
@@ -357,6 +420,31 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
     out.clear();
     err.clear();
     if (!loaded()) { err = "the tokenizer is not loaded"; return false; }
+    if (model_ != Model::SentencePiece || text.find(kMetaspace) == std::string_view::npos)
+        return encode_literals(text, parse_special, plain, out, err);
+    // the normalizer: U+2581 is a space; the plain spans move with the bytes dropped before them
+    std::vector<size_t> metaspaces;
+    normalized_.clear();
+    for (size_t at = 0, from = 0;; from = at + kMetaspace.size()) {
+        at = text.find(kMetaspace, from);
+        normalized_.append(text.substr(from, at == std::string_view::npos ? std::string_view::npos : at - from));
+        if (at == std::string_view::npos) break;
+        metaspaces.push_back(at);
+        normalized_ += ' ';
+    }
+    const auto moved = [&](size_t at) {
+        const size_t before = (size_t) (std::upper_bound(metaspaces.begin(), metaspaces.end(), at) - metaspaces.begin());
+        size_t whole = before;   // the metaspaces wholly before `at`
+        if (before > 0 && metaspaces[before - 1] + kMetaspace.size() > at) --whole;
+        return at - whole * (kMetaspace.size() - 1) - (before - whole) * (at - metaspaces[before - 1]);
+    };
+    normalized_plain_.clear();
+    for (const Span& s : plain) normalized_plain_.push_back({moved(s.begin), moved(s.end)});
+    return encode_literals(normalized_, parse_special, normalized_plain_, out, err);
+}
+
+bool Tokenizer::encode_literals(std::string_view text, bool parse_special, const std::vector<Span>& plain,
+                                std::vector<int32_t>& out, std::string& err) {
     out.reserve(text.size() / 3 + 16);
     const LiteralSet& set = parse_special ? all_ : always_;
     size_t pos = 0, scan = 0;

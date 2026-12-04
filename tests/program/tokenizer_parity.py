@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """tokenizer_parity: the C++ tokenizer must give tools/tokenizer.py's ids, exactly, over a corpus.
 
-usage: tokenizer_parity.py <tokenizer_test binary> <tokenizer dir of a pack> [--big FILE ...]
+usage: tokenizer_parity.py <tokenizer_test binary> <tokenizer dir of a pack> [--hf TOKENIZER_JSON] [--big FILE ...]
 
 The golden ids are made here, with the reference tokenizer, from the pack's vocab.json, merges.txt and token_type.json.
-Needs the `regex` package; without it the test is skipped (exit 77).
+With --hf (the checkpoint's own tokenizer.json, read by the `tokenizers` package) the golden ids are Hugging Face's
+instead, and the reference must equal them too, encoding and decoding (random id runs as well); a case with plain spans
+has no Hugging Face counterpart and keeps the reference's ids. Needs the `regex` package (and `tokenizers` for --hf);
+without it the test is skipped (exit 77).
 """
+import argparse
 import json
 import os
 import pathlib
@@ -20,17 +24,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 def load_reference(tdir: pathlib.Path):
     import tokenizer as ST
-    vocab = json.loads((tdir / "vocab.json").read_text(encoding="utf-8"))
-    tokens = [None] * len(vocab)
-    for k, i in vocab.items():
-        tokens[i] = k
-    merges = (tdir / "merges.txt").read_text(encoding="utf-8").split("\n")
-    types = json.loads((tdir / "token_type.json").read_text())
-    pre = json.loads((tdir / "tokenizer.json").read_text(encoding="utf-8")).get("pre", "qwen35")
-    return ST.Tokenizer(tokens, merges, types, pre=pre)
+    names = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json")
+    return ST.Tokenizer.from_pack_files({n: (tdir / n).read_bytes() for n in names})
 
 
-def corpus(tk, big):
+def corpus(tk, big, fuzz_cases=400):
     cases = []
 
     def add(name, text, special=False, plain=()):
@@ -66,8 +64,11 @@ def corpus(tk, big):
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789٣²Ⅰ", " \t\n\r  　\u0085\u001c",
         "'.,;:!?-_/\\()[]{}<>|@#$%^&*+=~`\"", "éñüßőαβджאام",
         "̀́̂ःिัิ‍‌", "你好世界あア가", "\U0001f600\U0001f680❤️✅",
-        "  ​﻿­", "힣\U000e0001\U0001d7ce", "<|im_start|>", "<think>", "</think>", "'s", "'re"]
-    for n in range(400):
+        "  ​﻿­", "힣\U000e0001\U0001d7ce", "\u2581\u2581 \u2581", "<|im_start|>", "<think>", "</think>", "'s", "'re"]
+    literals = sorted(tk.special_tokens)
+    if literals:                                # literals inside running text
+        pools.insert(-4, literals)
+    for n in range(fuzz_cases):
         k = rng.choice([3, 8, 20, 60, 200])
         parts = [rng.choice(rng.choice(pools)) if rng.random() < 0.8 else rng.choice(pools[-4:]) for _ in range(k)]
         s = "".join(parts)
@@ -82,29 +83,84 @@ def corpus(tk, big):
     return cases
 
 
+class HuggingFace:
+    """The checkpoint's tokenizer.json as the `tokenizers` package runs it, and how often the reference differs."""
+
+    def __init__(self, path: str, tk):
+        from tokenizers import Tokenizer as HF
+        self.hf, self.tk = HF.from_file(path), tk
+        self.cases = self.encode_bad = self.decode_bad = 0
+
+    def ids(self, name, text, special, plain):
+        """Hugging Face's ids for the case (the reference's when it has plain spans), the reference checked against them."""
+        ref = self.tk.encode(text, parse_special=special, plain=plain)
+        if plain:
+            return ref
+        self.cases += 1
+        self.hf.encode_special_tokens = not special
+        ids = self.hf.encode(text, add_special_tokens=False).ids
+        if ids != ref:
+            self.encode_bad += 1
+            print("REFERENCE ENCODE MISMATCH %s: %d ids, want %d" % (name, len(ref), len(ids)))
+        self.check_decode(name, ids, want_text=text.replace("\u2581", " ") if self.tk.model != "gpt2" else text)
+        return ids
+
+    def check_decode(self, name, ids, want_text=None):
+        """The reference decodes as Hugging Face does; a whole case's ids also give back its text, which the C++ test's
+        byte round trip checks on its side."""
+        got = self.hf.decode(ids, skip_special_tokens=False)
+        if got != self.tk.decode(ids) or (want_text is not None and got != want_text):
+            self.decode_bad += 1
+            print("DECODE MISMATCH %s" % name)
+
+    def random_runs(self, count, seed=2):
+        rng = random.Random(seed)
+        n = len(self.tk.tokens)
+        types = self.tk.token_types
+        byte_ids = [i for i in range(n) if types[i] == 6]
+        for k in range(count):
+            run = [rng.choice(byte_ids) if byte_ids and rng.random() < 0.4 else rng.randrange(n)
+                   for _ in range(rng.choice([1, 3, 10, 40]))]
+            run = [i for i in run if types[i] != 5]
+            self.cases += 1
+            self.check_decode("random%d" % k, run)
+
+
 def main():
-    exe, tdir = sys.argv[1], pathlib.Path(sys.argv[2])
-    big = sys.argv[4:] if len(sys.argv) > 3 and sys.argv[3] == "--big" else []
+    ap = argparse.ArgumentParser()
+    ap.add_argument("exe")
+    ap.add_argument("tdir", type=pathlib.Path)
+    ap.add_argument("--hf", help="the checkpoint's tokenizer.json: Hugging Face's ids are the golden ones")
+    ap.add_argument("--big", nargs="*", default=[])
+    a = ap.parse_args()
     try:
         import regex  # noqa: F401
-    except ImportError:
-        print("the regex package is missing")
+        if a.hf:
+            import tokenizers  # noqa: F401
+    except ImportError as e:
+        print("a package is missing: %s" % e)
         return 77
-    tk = load_reference(tdir)
-    cases = corpus(tk, big)
+    tk = load_reference(a.tdir)
+    hf = HuggingFace(a.hf, tk) if a.hf else None
+    cases = corpus(tk, a.big, fuzz_cases=1000 if hf else 400)
     with tempfile.TemporaryDirectory() as d:
         g = pathlib.Path(d) / "golden.bin"
         with open(g, "wb") as f:
             for name, text, special, plain in cases:
-                ids = tk.encode(text, parse_special=special, plain=plain)
+                ids = hf.ids(name, text, special, plain) if hf else tk.encode(text, parse_special=special, plain=plain)
                 raw = text.encode("utf-8")
                 spans = ",".join("%d:%d" % (len(text[:a].encode()), len(text[:b].encode())) for a, b in plain)
-                f.write(("CASE %s %d %d %d %d\n" % (name.replace(" ", "_"), int(special), len(raw), len(ids), len(plain))).encode())
+                f.write(("CASE %s %d %d %d %d\n" % ("_".join(name.split()), int(special), len(raw), len(ids), len(plain))).encode())
                 f.write(raw + b"\n")
                 f.write((spans + "\n").encode())
                 f.write((",".join(map(str, ids)) + "\n").encode())
-        r = subprocess.run([exe, str(tdir), str(g)])
+        r = subprocess.run([a.exe, str(a.tdir), str(g)])
     print("%d cases" % len(cases))
+    if hf:
+        hf.random_runs(1000)
+        print("reference against Hugging Face: %d cases, %d encode mismatches, %d decode mismatches"
+              % (hf.cases, hf.encode_bad, hf.decode_bad))
+        return r.returncode or int(bool(hf.encode_bad or hf.decode_bad))
     return r.returncode
 
 

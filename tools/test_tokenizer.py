@@ -1,4 +1,5 @@
-"""The tokenizer's piece memo changes speed, never ids; the files it extracts are the same bytes on every OS.
+"""The tokenizer's piece memo changes speed, never ids; the files it extracts are the same bytes on every OS; the
+SentencePiece-style BPE encodes and decodes as Hugging Face's tokenizers does (compared when the package is installed).
 
     python3 -m unittest tools.test_tokenizer
     BASALT_TOKENIZER_DIR=<pack>/tokenizer python3 -m unittest tools.test_tokenizer   # also the real vocabulary
@@ -142,6 +143,165 @@ class Extract(unittest.TestCase):
             for name in ("merges.txt", "tokenizer.json", "chat_template.jinja"):
                 data = (Path(d) / "tokenizer" / name).read_bytes()
                 self.assertTrue(b"\n" in data and b"\r" not in data, "%s: lines do not end in LF alone" % name)
+
+
+SP_SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>"]
+SP_ADDED = ["\u2581\u2581", "\u2581\u2581\u2581", "\n\n", "\t\t", "<b>", "<s>"]   # matched on the normalized text
+
+
+def sentencepiece_tokenizer_json(texts, n_merges=200) -> dict:
+    """A small SentencePiece-style BPE (tokenizer.json) trained on `texts`: the specials, the 256 byte tokens, the
+    characters of the texts but é and the CJK ones (so those fall back to bytes), the merges, then the added
+    non-special tokens."""
+    vocab = {t: i for i, t in enumerate(SP_SPECIALS)}
+    for b in range(256):
+        vocab["<0x%02X>" % b] = len(vocab)
+    norm = [t.replace(" ", "\u2581") for t in texts]
+    for ch in sorted(set("".join(norm))):
+        if ch != "\u00e9" and not "\u4e00" <= ch <= "\u9fff" and ch not in vocab:
+            vocab[ch] = len(vocab)
+    words = Counter()
+    for t in norm:
+        for w in t.replace("\u2581", " \u2581").split(" "):
+            if w:
+                words[tuple(c if c in vocab else "?" for c in w)] += 1
+    merges = []
+    for _ in range(n_merges):
+        pairs = Counter()
+        for w, c in words.items():
+            for a, b in zip(w, w[1:]):
+                if "?" not in (a, b):
+                    pairs[(a, b)] += c
+        if not pairs:
+            break
+        (a, b), _c = max(pairs.items(), key=lambda kv: (kv[1], kv[0]))
+        if a + b in vocab:
+            break
+        merges.append([a, b])
+        vocab[a + b] = len(vocab)
+        new = Counter()
+        for w, c in words.items():
+            out, i = [], 0
+            while i < len(w):
+                if i + 1 < len(w) and (w[i], w[i + 1]) == (a, b):
+                    out.append(a + b)
+                    i += 2
+                else:
+                    out.append(w[i])
+                    i += 1
+            new[tuple(out)] += c
+        words = new
+    for t in SP_ADDED:
+        vocab.setdefault(t, len(vocab))
+    added = [{"id": vocab[t], "content": t, "single_word": False, "lstrip": False, "rstrip": False,
+              "normalized": False, "special": True} for t in SP_SPECIALS]
+    added += [{"id": vocab[t], "content": t, "single_word": False, "lstrip": False, "rstrip": False,
+               "normalized": True, "special": False} for t in SP_ADDED]
+    return {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+            "pre_tokenizer": None, "post_processor": None,
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+                {"type": "ByteFallback"}, {"type": "Fuse"}]},
+            "model": {"type": "BPE", "dropout": None, "unk_token": "<unk>", "continuing_subword_prefix": None,
+                      "end_of_word_suffix": None, "fuse_unk": True, "byte_fallback": True, "ignore_merges": False,
+                      "vocab": vocab, "merges": merges}}
+
+
+SP_CORPUS = CORPUS + [
+    "  two  spaces   three ", " leading", "trailing ", "\u2581already\u2581metaspace \u2581", "caf\u00e9 na\u00efve",
+    "\u4f60\u597d \u4e16\u754c", "<b>bold</b> <s> x", "System<ctrl0>You are kind.<ctrl100>\nUser<ctrl0>hi<ctrl100>\n"
+    "Assistant<ctrl0><ctrl1>think<ctrl2>answer<ctrl3>{\"name\": \"f\"}<ctrl4><ctrl100>", "\n\n\n\t\t\tx",
+    "<ctrl0<ctrl0>>", "e\u0301 \U0001f600", "a" * 3000, "the cat " * 400]
+
+
+def sentencepiece_pack_tokenizer(tj: dict, d: Path):
+    """The tokenizer as the converter writes it into a pack, read back as the server reads it."""
+    import types
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "convert"))
+    import checkpoint as C
+    (d / "tokenizer.json").write_text(json.dumps(tj), encoding="utf-8")
+    (d / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<ctrl100>", "bos_token": "<bos>",
+                                                         "pad_token": "<pad>"}), encoding="utf-8")
+    ck = types.SimpleNamespace(dir=d, text={"vocab_size": len(tj["model"]["vocab"])})
+    kv = C.tokenizer_kv(ck, "toy", None)
+    T.extract_metadata(kv, d / "pack")
+    names = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json")
+    return kv, T.Tokenizer.from_pack_files({n: (d / "pack" / "tokenizer" / n).read_bytes() for n in names})
+
+
+class SentencePiece(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.tj = sentencepiece_tokenizer_json(SP_CORPUS)
+        cls.kv, cls.tk = sentencepiece_pack_tokenizer(cls.tj, Path(cls.tmp.name))
+        cls.ids = cls.tj["model"]["vocab"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_the_pack_spells_tokens_as_bytes(self):
+        self.assertEqual(self.kv["tokenizer.ggml.model"], "sentencepiece_bpe")
+        tokens, types = self.kv["tokenizer.ggml.tokens"], self.kv["tokenizer.ggml.token_type"]
+        self.assertEqual((tokens[self.ids["<0x41>"]], types[self.ids["<0x41>"]]), ("<0x41>", 6))
+        self.assertEqual((tokens[self.ids["\u2581\u2581"]], types[self.ids["\u2581\u2581"]]), ("  ", 4))
+        self.assertEqual((tokens[self.ids["<ctrl1>"]], types[self.ids["<ctrl1>"]]), ("<ctrl1>", 3))
+        self.assertEqual(tokens[self.ids["\u2581"]], "\u0120")       # a space, byte-level spelled
+
+    def test_characters_outside_the_vocabulary_are_bytes(self):
+        self.assertEqual(self.tk.encode("\u00e9"), [self.ids["<0xC3>"], self.ids["<0xA9>"]])
+        self.assertEqual(self.tk.encode("\u2581"), self.tk.encode(" "))
+        self.assertEqual(self.tk.token_bytes(self.ids["<0xC3>"]), b"\xc3")
+
+    def test_specials(self):
+        ids = self.tk.encode("x<ctrl1>y", parse_special=True)
+        self.assertIn(self.ids["<ctrl1>"], ids)
+        self.assertNotIn(self.ids["<ctrl1>"], self.tk.encode("x<ctrl1>y"))
+        self.assertIn(self.ids["\u2581\u2581"], self.tk.encode("a  b"))   # a normalized added token: always
+        self.assertNotIn(self.ids["<ctrl1>"], self.tk.encode("x<ctrl1>y", parse_special=True, plain=[(1, 8)]))
+
+    def test_decode_follows_byte_fallback(self):
+        b = self.ids
+        self.assertEqual(self.tk.decode([b["<0xC3>"], b["<0xA9>"]]), "\u00e9")
+        self.assertEqual(self.tk.decode([b["<0xC3>"], b["<0x41>"], b["a"]]), "\ufffd\ufffda")
+
+    def test_long_input_is_not_quadratic(self):
+        import time
+        text = "the cat sat " * 20000
+        t0 = time.perf_counter()
+        ids = self.tk.encode(text)
+        self.assertLess(time.perf_counter() - t0, 5.0)
+        self.assertEqual(self.tk.decode(ids), text)
+
+    def test_equals_hugging_face(self):
+        try:
+            from tokenizers import Tokenizer as HF
+        except ImportError:
+            self.skipTest("the tokenizers package is not installed")
+        hf = HF.from_str(json.dumps(self.tj))
+        for text in SP_CORPUS + ["".join(SP_CORPUS)]:
+            for special in (False, True):
+                hf.encode_special_tokens = not special
+                want = hf.encode(text, add_special_tokens=False).ids
+                self.assertEqual(self.tk.encode(text, parse_special=special), want, text[:40])
+                self.assertEqual(self.tk.decode(want), hf.decode(want, skip_special_tokens=False), text[:40])
+        b = self.ids
+        for run in ([b["<0xC3>"], b["<0x41>"]], [b["<0xE4>"], b["<0xBD>"]], [b["<0xFF>"], b["a"], b["<0xC3>"], b["<0xA9>"]]):
+            self.assertEqual(self.tk.decode(run), hf.decode(run, skip_special_tokens=False))
+
+    def test_the_converter_refuses_other_layouts(self):
+        import copy
+        for change in (lambda t: t.__setitem__("pre_tokenizer", {"type": "Metaspace"}),
+                       lambda t: t.__setitem__("normalizer", None),
+                       lambda t: t["model"].__setitem__("ignore_merges", True),
+                       lambda t: t["added_tokens"][0].__setitem__("normalized", True),
+                       lambda t: t["model"]["vocab"].pop("<0x00>")):
+            tj = copy.deepcopy(self.tj)
+            change(tj)
+            with tempfile.TemporaryDirectory() as d, self.assertRaises(Exception):
+                sentencepiece_pack_tokenizer(tj, Path(d))
 
 
 if __name__ == "__main__":

@@ -242,14 +242,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     tok = ByteTokenizer()
     if "vocab.json" in files:
         import tokenizer as ST
-        vocab = json.loads(files["vocab.json"].decode("utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = files["merges.txt"].decode("utf-8").split("\n")
-        types = json.loads(files["token_type.json"])
-        pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
-        tok = ST.Tokenizer(tokens, merges, types, pre=pre)
+        tok = ST.Tokenizer.from_pack_files(files)
     has_grammar = False
     if not a.mock_engine:
         vision = None
