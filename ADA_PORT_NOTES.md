@@ -61,11 +61,9 @@ the fallback so the trap is never launched.
   server, 450 W, DDR5-4400, 4 rotated pairs): conv / struct / prose / decode_tps 111.2 / 200.3 / 120.4 / 170.2 -> 118.7 /
   212.3 / 127.3 / 180.1, +5.8 %, faster in every pair (basalt-bench: the HC read alone +3.53 %, the route on top +1.40 %).
   The gate's rows (100 chunks, T 3) are byte-identical; greedy, and sampled with `--adapt-swaps 0`, are identical.
-- Measuring: plain basalt-bench asks for the per-window log unless `--no-windows`, about 2 % slower, so compare its tok/s
-  only with its own. It keeps the last of a repeated engine flag, so two experiment gates go in one `--exp a=0,b=0`.
-- Comparing the quality gate across builds: its rows follow the GPU slots, and a bigger binary leaves less VRAM (6491 slots
-  against 6515 changed nearly every row, KLD 0.0620 against 0.0619). Fix `--expert-cache` when comparing; with it equal the
-  rows are byte-identical.
+- Measuring: plain basalt-bench writes the per-window log unless `--no-windows` (about 2 % slower) and keeps the last of
+  a repeated engine flag (`--exp a=0,b=0`). The gate's rows follow the GPU slots, and a bigger binary leaves less VRAM:
+  fix `--expert-cache` when comparing builds; with it equal the rows are byte-identical.
 - DeepSeek-V4.1 on 8.9: its code uses no bulk copies, griddepcontrol or FP4 tensor cores; DSpark decodes MXFP4 in
   software. Since upstream 0.3.1+13 one kernel uses a cluster: the index key (`index_key_kernel`, attn_index.cu, eight
   blocks a token). Below 9.0 it compiles without its cluster and traps, and `index_keys()` runs `index_key_block_kernel`
@@ -84,17 +82,11 @@ the fallback so the trap is never launched.
   rows bitwise), so the 4090's bits of the same kernel are its frozen value below 9.0: 9c13389dbf259e5f. Unlike the values
   above, this one was not checked against a replaced kernel on the 4090: it pins the dp4a kernel's bits for later changes.
 - Draft reads: on 8.9 the draft graphs' hyper-connection reads, their router and q8_1 rows run as one kernel,
-  `hc_fused_ada` (hc_fused_ada.cu), where `hc_fused` does not run. Verify stays on `k_hc_ada`, and `--exp hc_fused_ada=0`
-  keeps the separate kernels. A one-row read now takes fused_gr_read_multi's bits instead of gr_read's, which only the
-  drafts see: greedy and sampled output with swaps off, and the gate's rows at equal slots, are identical.
-  `hc_fused_ada_parity`: 0 differing cases at T 1..8, 0 of 208 stress reads, 0 stuck with 100 SMs held. Microbench at
-  450 W, T = 1, hot / cold: read 24.4 / 32.7 -> 12.5 / 26.3 us; with the router 38.1 / 44.2 -> 17.0 / 33.4 us. The same
-  binary on against off at 450 W, development only: struct +0.15 % (10 pairs), conv +0.7 % and prose +1.8 % pooled over 8
-  seeds; on identical text conv +0.5 %, prose about +1.3 %. The traces suggested about 1.4 % on struct; the GDN commit
-  running beside the draft may be why it does not show. Struct runs near 199 tok/s were seen with it, but in the same-binary
-  A/B the worst dip (203) was with it off.
-- Measuring conv and prose: their text path moves them more than most changes do, so use several seeds. Seed 7 alone
-  showed this kernel at +4.4 % on conv.
+  `hc_fused_ada` (hc_fused_ada.cu), where `hc_fused` does not run; verify stays on `k_hc_ada`, `--exp hc_fused_ada=0`
+  keeps the separate kernels. A one-row read takes fused_gr_read_multi's bits (drafts only): output and gate rows are
+  identical. `hc_fused_ada_parity`: 0 differing cases at T 1..8. Microbench at 450 W, T = 1, hot / cold, with the router:
+  38.1 / 44.2 -> 17.0 / 33.4 us. On against off, development only: struct +0.15 % (10 pairs), conv +0.7 % and prose
+  +1.8 % over 8 seeds. Conv and prose move with their text more than with most changes: measure them over seeds.
 - NVFP4 prefill: `fp4_tensor_cores()` (layout.cpp) is true only for major >= 12. `fp4_pack()`, `fp4_every_layer()` and
   `fp4_l` (experts.hpp) depend on it, so NVFP4 experts take the MMQ path (src/prefill/mmq, mmq_nvfp4) and the MMQ
   buffers are sized for every chunk length. If a buffer overflow or wrong-size error shows up in prefill, look at
@@ -122,28 +114,19 @@ the fallback so the trap is never launched.
   `peer_share_parity` runs with the share on the one card: ok. `ds41_peer_parity` passes with one card.
 - Not run end to end, for want of a second card: the expert tier, the layer split and its overlapped windows, the prompt
   split, the GDN and head splits, and DeepSeek's second-card tier.
-- Mixed Blackwell + Ada setups (a 5090 main card with a 4090 tier, or the other way round): build with `cmake -S . -B
-  build-mixed -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="120;89" -DBASALT_MODELS=all` (ada_build.bat
-  builds 89 only). The engine refuses at start a card its build has no device code for (`build_archs.hpp`, checked in
-  cli/gpu.cpp and device.cu), since a 5090 would otherwise run the 8.9 PTX with its sm_90 paths trapping. FP4 prompt
-  kernels run only when every engine card is 12.x (`fp4_tensor_cores`; the process sees only its own cards), so on a mixed
-  set every card reads NVFP4 prompts through MMQ: the buffers, chunk plan, peer share and row rounding are the same on
-  every card, and `fp4_pack()` / `fp4_every_layer()`, decided once on the main card, hold on all of them. The price is
-  the 5090's FP4 prompt speed; decode does not use FP4 tensor cores. Everything else already chooses per card (decode's
-  expert rows use the same arithmetic on both, so a tier's rows still do not depend on where an expert sits). Checked on
-  the 4090 with the 120;89 binary only (it holds 99 sm_89 and 99 sm_120 images plus the sm_120a FP4 module): GPU suite
-  116 of 124 pass, 6 skip, 2 fail (`file_expert_repin_test`, `gdn_head_split_parity`'s tolerance, both as above); output
-  identical to fork_4090's 89-only build. Never run with a Blackwell card: its half of the binary is compiled, not run.
+- Mixed Blackwell + Ada setups: build with `-DCMAKE_CUDA_ARCHITECTURES="120;89"` (ada_build.bat builds 89 only). The
+  engine refuses at start a card its build has no device code for (`build_archs.hpp`), since a 5090 would otherwise run
+  the 8.9 PTX with its sm_90 paths trapping. Flash-Next's FP4 prompt kernels run only when every engine card is 12.x
+  (`fp4_tensor_cores`), so on a mixed set every card reads NVFP4 prompts through MMQ, with the same buffers, chunk plan
+  and row rounding; everything else chooses per card. Checked on the 4090 with the 120;89 binary only (output identical
+  to the 89-only build); never run with a Blackwell card.
 - DeepSeek-V4.1: every `ds41_*` parity test passes on 8.9; no pack has been run (none downloaded).
 - The other Flash-Next formats (IQ1_S to Q8_0, the K-quants, Q2_0): their kernel parity tests pass on 8.9 (`iq_*`,
   `dec_moe_parity_kq`, `prefill_mmq_*`, `native_expert_parity_*`); only the NVFP4 pack has been run end to end.
-- End to end on the NVFP4 pack, 450 W: `generate_prompt_test`, `stdin_stop_test`, `grammar_engine_test` and
-  `grammar_batch_test` (`--parallel 4`) pass; vision `dynamic`, the sidecar on GPU 0 and on the CPU each read the wordmark
-  in assets/basalt-lockup-light.png as "Basalt" (1.1 / 1.3 / 4.4 s); the router swaps two models both ways (about 25 s a
-  swap). Greedy and sampled output with swaps off is identical to fork_4090 at cab6afa3.
-- Fixed on the way (not Ada-specific): the sidecar kept an image open past its OK line (WinError 32 on Windows), and
-  the model-pack ctest entries were never registered. Left as they are, Windows only: `file_expert_repin_test` (Linux's
-  unified addressing) and `iq_avx512_test`'s frozen hashes under MSVC on Zen 5 (max rel error against double 4e-6).
+- End to end on the NVFP4 pack, 450 W: `generate_prompt_test`, `stdin_stop_test` and the grammar tests pass; vision
+  (`dynamic`, the sidecar on GPU 0 and on the CPU) reads the wordmark; the router swaps two models both ways.
+- Windows only, left as they are: `file_expert_repin_test` (Linux's unified addressing) and `iq_avx512_test`'s frozen
+  hashes under MSVC on Zen 5 (max rel error against double 4e-6).
 - sm_120-only tests skip below their compute capability: `hc_fused_parity`, `prefill_fp4_test`, `mid_chain_hold*`,
   `qsa_mid_parity`. moe_fp4.cu (library `prefill_fp4`) builds for the Blackwell "a" target alone, never run on 8.9.
 
@@ -192,20 +175,15 @@ the fallback so the trap is never launched.
   `bf16_rows_dot` itself passes. The thresholds were left as they are.
 
 ## Upstream's own Ada peer and the rest of 0.4.1 (merged 2026-11-18)
-- Upstream added a narrower Ada mode (ba7d5d72, #343: `-DPEER_ADA=ON` compiled a list of peer-tier files for sm_89).
-  Here `PEER_ADA=ON` adds 89 to `CMAKE_CUDA_ARCHITECTURES` instead (the start refuses a card whose code the build lacks,
-  `build_archs.hpp`). gdn_window.cu keeps the fork's `REC_NO_CLUSTER` stubs (they also cover an 89-only build's host
-  pass); gu2.cuh and mmq_common.cuh take upstream's `pdl_launch_dependents` (nothing below 9.0); dec_moe.cuh's TMA kernel
-  is compiled out below 9.0 by upstream's guard.
-- The rest adds no instruction 8.9 lacks (fp16 KV prompt attention: f16 mma m16n8k16 and ldmatrix; plain loads; host
-  code). `gqa_attn_parity` takes the 4090's own bits below 9.0 (the same before and after upstream's next-chunk fetch).
-- Output: with `--kv int8` (with and without prompt lookup) 3 greedy and 2 sampled cases are identical to fork_4090's.
-  With the default fp16 KV they differ from the first token on, by upstream's design: its fp16 prompt attention now rounds
-  q and p to fp16 and runs one fp16 mma instead of hi + lo parts (c8f54503; upstream's gate: lossless).
-- sm_120 SASS as upstream's in the 21 files, but for verify_kernels.cu's two kernels whose constant-bank load reads
+- Upstream's `-DPEER_ADA=ON` (#343) compiled a list of peer-tier files for sm_89; here it adds 89 to
+  `CMAKE_CUDA_ARCHITECTURES` instead (the start refuses a card whose code the build lacks, `build_archs.hpp`).
+  gdn_window.cu keeps the fork's `REC_NO_CLUSTER` stubs; the rest adds no instruction 8.9 lacks. `gqa_attn_parity`
+  takes the 4090's own bits below 9.0.
+- Output: int8 KV identical; fp16 KV differs from the first token by upstream's design (c8f54503: q and p rounded to
+  fp16, one fp16 mma). sm_120 SASS as upstream's but for verify_kernels.cu's two kernels whose constant-bank load reads
   offset 8 instead of 0 (the fork's `g_l2_ahead_sink` comes first in the address table; the same instructions).
 - Speed (2 rotated pairs, engine_bench community, int8 KV, 450 W, DDR5-4800): decode_tps 197.4 against 197.9; prefill
-  16K +1.8 %, 64K -3.6 % from where the adaptive swaps left the experts (`--adapt-swaps 0`: 6260 against 6264).
+  16K +1.8 %, 64K -3.6 % from where the adaptive swaps left the experts.
 
 ## Upstream 0.5.0: Hy4-flash, and 0.5.0+58: the shared routing flags (merged 2026-11-20)
 - Hy4-flash builds for 8.9 as it is (f16 mma, ldmatrix, cp.async, e4m3 cvt, NVFP4 experts through MMQ; `attend_mma_kernel`
@@ -294,6 +272,28 @@ the fallback so the trap is never launched.
 - Several requests at once (int8 KV, 4 slots of 2,048, `--vram-reserve-mib 256`: at the default the integration refuses
   four slots though two leave 2.3 GB free): against the chain +0.8 / +2.7 / +2.6 % at 1 / 2 / 4. Windows hold 3 to 5
   rows a request, so the old fork's int8-MMA grouped experts (from 160 entries) ran 20 of 22,396 calls at four: no loss.
+
+## Upstream 0.6.2+312: Qwen3.6-35B-A3B, GLM-5.3-Flash, the 27B's tree verify (merged 2026-12-04)
+- Conflicts in 16 files kept the fork's 8.9 handling; #972's `finish_row_kernel` replaces the fork's finish a block a row
+  (`experts_finish_par` launches it). NVTX (on where nvtx3 is found) needs `NOMINMAX` on Windows for std::min / max.
+- Qwen3.6-35B-A3B: its decode-window experts (moe_tile.cu) were built for sm_120a alone; they build for 8.9 (E2M1 by
+  table), and below 12.0 a prompt chunk runs them too, 512 rows at a time, where 12.x takes the FP4 grouped products
+  (`fp4_moe_cores`; the chunk scratch still holds their unused ~160 MiB). `qwen35_moe_parity_test` without a pack below
+  12.0, random experts: against double 3.6e-4, MMQ 1.2e-2 apart, a token's rows bitwise at half the batch.
+- The 27B's UBTree verify (#1195) runs dense windows of up to 32 rows through the cluster `rec_tree32_kernel`; below 9.0
+  `rec_split_tree32_kernel` (dynamic shared memory opted in per device) runs them: `dec_gdn_parity`'s 32-row tree within
+  7.3e-7 of the CPU. GLM-5.3-Flash checks no compute capability; its tests take 8.9 too, its kernel parity tests pass.
+  Given `GLM5NEXT_TINY_PACK` (`tools/convert/glm5next_tiny_pack.py`; their POSIX shell call skips here) the model tests
+  pass but `glm5next_pack` (writes to /tmp) and two `glm5next_forward` checks, the same each run (12 tokens in one window
+  vs one at a time 2.4e-2 RMS over a 1.9e-2 bound; the Q8_0 twin picks another token), not compared on Blackwell.
+- CPU 143/143; GPU 203, 12 skip, the 5 known fails plus `window_gemm_parity` (#1195's vec8 BF16 `norm_pack` sums in
+  another order than `rms_norm_rows`, on any card); `dense_kv_k8v5_parity` passed host pointers (fixed). SASS of 53 files
+  as upstream's; Flash-Next output identical (fp16 and int8 KV); Inkling's greedy text, gate rows (0.00286 / 97.79 %) and
+  batch check as before. A served Inkling pack now makes 64 slots unless `--max-running` caps them: at fp16 KV they do
+  not fit beside its experts on 24 GB, so the gate takes `-- --max-running 1`. No 35B-A3B, GLM or 27B pack was run.
+- A/B (450 W, DDR5-4800, monitor on the 4090): Flash-Next decode_tps 174.4 vs 172.5 (-1.1 %; struct's same text -0.7 %
+  inside a 4 % pair spread, conv another text); the merge keeps 0.2 GiB fewer experts on the card (18.5 vs 18.7 GiB, a
+  second cache shrink at start, not traced). Inkling seed 1: conv +1.7, prose -0.9, struct +3.4 % (one old run).
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`

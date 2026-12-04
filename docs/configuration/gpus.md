@@ -158,9 +158,12 @@ is refused. On a Blackwell + Ada pair:
   tests pass here). No pack of either has been run here.
 - Inkling 2 Mini runs on an Ada card alone (both packs run here). In `split` or `peer` each card picks its own prompt
   kernels (FP4 experts only on 12.x, the Q8_0 projections and MXFP8 experts in their 8.9 forms).
-- Gemma 4 and ERNIE-5.5-Flash build for 8.9 and their parity tests pass here; Qwen3.8-35B-A3B builds, and its expert
-  test needs a pack. No pack of the three has been run here. A Gemma 4 pack with NVFP4 experts is refused below 12.x
-  (its prompts read them on FP4 tensor cores): convert it with `--experts-mxfp8` for every layer.
+- Gemma 4 and ERNIE-5.5-Flash build for 8.9 and their parity tests pass here. A Gemma 4 pack with NVFP4 experts is
+  refused below 12.x (its prompts read them on FP4 tensor cores): convert it with `--experts-mxfp8` for every layer.
+- Qwen3.6-35B-A3B: below 12.x a prompt chunk's experts run the decode window's tensor-core kernels, 512 rows at a time,
+  instead of the FP4 grouped products (`qwen35_moe_parity_test` checks them here on random experts).
+- GLM-5.3-Flash builds for 8.9 and its kernel parity tests pass here; an Ada card may be its main card or its peer.
+- No pack of Gemma 4, ERNIE, Qwen3.6-35B-A3B or GLM-5.3-Flash has been run here.
 - Not run here: no second card was available, so every two-card mode has been checked only by the parity tests and
   with the 4090 alone running the `"120;89"` binary.
 
