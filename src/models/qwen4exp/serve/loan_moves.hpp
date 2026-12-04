@@ -52,4 +52,9 @@ struct IssuedTrade {
 /// whose slot `to` an issued copy may have overwritten, becomes `miss`.
 void settle_trades(int32_t* table, int32_t n, const std::vector<IssuedTrade>& issued, bool landed, int32_t miss);
 
+/// Whether a prompt read beside decoding slots can lay its buffers in memory of its own instead of lending cache
+/// slots: `need` bytes must fit in the card's free memory with `reserve` bytes left free after it.  Then no expert
+/// leaves the cache for the read, and the decoding slots compute every expert where they did before it.
+bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes);
+
 }  // namespace basalt::models::qwen4exp::serve

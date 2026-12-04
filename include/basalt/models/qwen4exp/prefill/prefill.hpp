@@ -132,9 +132,9 @@ public:
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
     /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
     bool set_peer(core::PeerExperts* peer, std::string& err);
-    /// The bytes `set_peer` takes on the peer card for chunks of up to `chunk` tokens (0: no peer share); the peer tier
-    /// leaves them free when it sizes itself.
-    static uint64_t peer_bytes(int64_t chunk);
+    /// The bytes `set_peer` takes on peer card `peer_dev` for chunks of up to `chunk` tokens (0: no peer share); the
+    /// peer tier leaves them free when it sizes itself.
+    static uint64_t peer_bytes(int64_t chunk, int peer_dev);
     /// gpu-mode peer where only the main card has FP4 tensor cores (a Blackwell main card with an older tier card): the
     /// main card alone decides whether NVFP4 prompt experts run on them.  The caller keeps prompt layers off the other
     /// cards; a tier card's share of a chunk's rows runs through MMQ either way.  Called before the prompt path is sized.

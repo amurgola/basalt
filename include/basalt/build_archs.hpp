@@ -9,12 +9,14 @@
 #error "BASALT_CUDA_ARCHS is defined by CMake from CMAKE_CUDA_ARCHITECTURES"
 #endif
 
+#include "basalt/core/cuda_cc.hpp"
+
 namespace basalt {
 
-/// Whether the engine has kernels for compute capability major.minor in some build: 12.0 (Blackwell), 8.9 (Ada) and
-/// 8.6 (Ampere). Whether this build holds them is build_has_arch's question.
+/// Whether the engine has kernels for compute capability major.minor in some build: this build's Blackwell one (12.0 or
+/// 12.1), 8.9 (Ada) and 8.6 (Ampere). Whether this build holds them is build_has_arch's question.
 inline bool arch_supported(int major, int minor) {
-    return (major == 12 && minor == 0) || (major == 8 && (minor == 9 || minor == 6));
+    return core::cuda_cc_is_ours(major, minor) || (major == 8 && (minor == 9 || minor == 6));
 }
 
 /// Whether the comma-separated architecture list `list` ("120,89"; a suffix such as "a" or "-real" after the number is

@@ -205,7 +205,7 @@ class ConvertTest(unittest.TestCase):
         for k, val in m["geometry"].items():
             self.assertEqual(kv["ergo." + k], val)
         self.assertEqual((kv["general.sampling.temp"], kv["general.sampling.top_p"]), (1.0, float(np.float32(0.99))))
-        self.assertEqual((kv["tokenizer.ggml.model"], kv["tokenizer.ggml.pre"]), ("sentencepiece_bpe", "ergo"))
+        self.assertEqual((kv["tokenizer.ggml.model"], kv["tokenizer.ggml.pre"]), ("gpt2", "ergo"))
         self.assertEqual(len(kv["tokenizer.ggml.tokens"]), self.fx.vocab)
         self.assertEqual(m["license"], {"name": "toy-license", "text": "the license text\n"})
         self.assertIn("tokenizer/vocab.json", self.mf.names())

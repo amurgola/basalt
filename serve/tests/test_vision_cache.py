@@ -240,6 +240,61 @@ class VisionCache(unittest.TestCase):
             self.assertEqual(list(v.dir.glob("req-*.sve")), [])
             self.assertEqual(v.pinned, {})
 
+    def test_evict_survives_permission_error_on_locked_sve(self):
+        real_unlink = Path.unlink
+
+        def locked_sve(self, missing_ok=False):
+            if self.suffix == ".sve" and not self.name.startswith("req-"):
+                raise PermissionError(13, "locked by engine", str(self))
+            return real_unlink(self, missing_ok=missing_ok)
+
+        for v in self.each_path():
+            with mock.patch.object(vision, "VISION_CACHE_BYTES", 4 * len(SVE)), \
+                    mock.patch.object(Path, "unlink", locked_sve):
+                self.assertTrue(self.readable(v, [f"i{n}" for n in range(10)]))
+                self.assertLessEqual(len(v.cache), 4)
+                self.assertLessEqual(v.cache_bytes, 4 * len(SVE))
+
+    def test_raw_hash_cache_skips_repeat_normalize_and_recovers_after_eviction(self):
+        for v in self.each_path():
+            v.raw_keys = {}
+            norm_calls = []
+
+            def fake_norm(raw):
+                norm_calls.append(raw)
+                return b"norm:" + raw
+
+            v.normalize = fake_norm
+            with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+                imgs1 = v.read(["img1"], allowed=True)
+                self.assertEqual(len(norm_calls), 1)
+                self.assertEqual(imgs1, [b"norm:img1"])
+                v.encode(imgs1)
+
+                # Second turn with same raw source hits raw_keys without re-normalizing
+                imgs2 = v.read(["img1"], allowed=True)
+                self.assertEqual(len(norm_calls), 1)
+                self.assertEqual(imgs2, [b"img1"])
+                v.encode(imgs2)
+
+                # Evict from cache while raw_keys still has the mapping: re-normalizes cleanly
+                v.cache.clear()
+                v.cache_bytes = 0
+                v.encode(imgs2)
+                self.assertEqual(len(norm_calls), 2)
+
+    def test_raw_keys_map_stays_bounded(self):
+        v = sidecar()
+        try:
+            v.raw_keys = {}
+            v.normalize = lambda raw: b"norm:" + raw
+            with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+                for i in range(300):
+                    v.read([f"img-{i}"], allowed=True)
+            self.assertLessEqual(len(v.raw_keys), 256)
+        finally:
+            shutil.rmtree(v.dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

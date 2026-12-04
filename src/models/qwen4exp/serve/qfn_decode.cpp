@@ -51,10 +51,8 @@ void QfnRequest::decode_state_begin() {
     drafts = std::vector<int32_t>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0);
     dprob = std::vector<float>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0.0f);
     sbuf = std::vector<int32_t>((size_t) runtime_.S, 0);
-    if (runtime_.o.suffix_draft > 0) {
-        runtime_.sfx->reset();
-        for (int64_t t : ids) runtime_.sfx->append((int32_t) t);
-    }
+    if (runtime_.o.suffix_draft > 0 && (!in_slot || solo_req))
+        runtime_.sfx->sync(ids32.data(), ids32.size());
     sfx_windows = 0;
     sfx_drafts = 0;
     sfx_ok = 0;
@@ -480,5 +478,27 @@ void QfnRequest::decode_end() {
 }
 
 Flow QfnRequest::decode() { return decode_loop(*this); }
+
+bool QfnRuntime::window_parts(basalt::core::WindowParts& p) const {
+    // both chains' stages: the dedup guards against the two chains overlapping or a chain cycling (ver_same can be
+    // its own next with split_same), so no Verifier is summed twice and a cycle stops the walk instead of looping
+    const basalt::core::Verifier* seen[16];
+    int n_seen = 0;
+    const auto add = [&](const basalt::core::Verifier* v) {
+        for (int i = 0; i < n_seen; ++i) {
+            if (seen[i] == v) return false;
+        }
+        if (n_seen == 16) return false;
+        seen[n_seen++] = v;
+        p.gpu_wait_ms += v->ms_wait;
+        p.cpu_offload_ms += v->ms_pool;
+        p.host_ms += v->ms_host;
+        p.launch_ms += v->ms_launch;
+        return true;
+    };
+    for (const basalt::core::Verifier* v = &ver; v != nullptr && add(v); v = v->next_stage()) {}
+    for (const basalt::core::Verifier* v = &ver_b; v != nullptr && add(v); v = v->next_stage()) {}
+    return true;
+}
 
 }  // namespace basalt::models::qwen4exp::serve

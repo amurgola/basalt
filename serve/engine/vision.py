@@ -96,40 +96,79 @@ class Vision:
     """The resident `basalt-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
     cached by content hash."""
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
+        self._owns_log = owns_log
+        if isinstance(log, (str, os.PathLike)):
+            log = open(log, "a", encoding="utf-8")
+            self._owns_log = True
+        self._log = log
         self.dir = Path(tempfile.mkdtemp(prefix="basalt-vision-"))
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
         self.ready_s = 0.0                              # last start's time to READY
         self.proc = None
-        if start:
-            self._start()
-        else:
-            self.stopped = True
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int]] = {}  # LRU cache: file, image tokens, bytes
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
+        self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
+        if start:
+            try:
+                self._start()
+            except BaseException:
+                self.close()
+                raise
+        else:
+            self.stopped = True
+
+    def _cleanup_proc(self, proc=None) -> None:
+        """Kill, reap, and close the pipes of a sidecar child process."""
+        proc = self.proc if proc is None else proc
+        if proc is None:
+            return
+        poll = getattr(proc, "poll", None)
+        kill = getattr(proc, "kill", None)
+        try:
+            if callable(kill) and (not callable(poll) or poll() is None):
+                kill()
+        except OSError:
+            pass
+        wait = getattr(proc, "wait", None)
+        if callable(wait):
+            try:
+                wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+        if self.proc is proc:
+            self.proc = None
 
     def _start(self):
         args, log, env = self.spawn
         t0 = time.time()
-        self.proc = lifeline.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
-                                   text=True, encoding="utf-8", bufsize=1, env=env)
-        frame_pipes(self.proc, False)
+        proc = lifeline.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
+                              text=True, encoding="utf-8", bufsize=1, env=env)
+        self.proc = proc
         try:
+            frame_pipes(proc, False)
             line = self._readline(VISION_READY_S, "the vision encoder did not start")
-        except RuntimeError:                            # silent: it was ended, and is not left half-started
+            if line.startswith("VIDEO "):                # whether it reads video, before READY
+                self.video = line[6:].strip()
+                line = self._readline(VISION_READY_S, "the vision encoder did not start")
+            if not line.startswith("READY"):
+                raise RuntimeError("the vision encoder did not start: " + line.strip())
+        except BaseException:
             self.stopped = True
+            self._cleanup_proc(proc)
             raise
-        if line.startswith("VIDEO "):                    # whether it reads video, before READY
-            self.video = line[6:].strip()
-            line = self._readline(VISION_READY_S, "the vision encoder did not start")
-        if not line.startswith("READY"):
-            raise RuntimeError("the vision encoder did not start: " + line.strip())
         self.ready_s = time.time() - t0
         self.stopped = False
 
@@ -158,7 +197,7 @@ class Vision:
     video = None                                        # "on <release> ..." or "off <reason>", from the encoder
 
     def alive(self) -> bool:
-        return not self.stopped and self.proc.poll() is None
+        return not self.stopped and self.proc is not None and self.proc.poll() is None
 
     def video_state(self):
         """Whether the encoder reads video ("on ..." / "off <reason>"); None before it has said."""
@@ -175,11 +214,7 @@ class Vision:
 
     def restart(self):
         """Start the encoder again, keeping the cache."""
-        try:
-            if self.proc is not None:
-                self.proc.kill()
-        except OSError:
-            pass
+        self._cleanup_proc()
         self._start()
 
     def read(self, sources: list, allowed: ImageSources | None = None) -> list[bytes]:
@@ -187,9 +222,29 @@ class Vision:
         turn, so a slow source holds up only its own request."""
         seen: dict[str, bytes] = {}
         out, total = [], 0
+        lock = getattr(self, "lock", None)
+        raw_keys = getattr(self, "raw_keys", None)
+        cache = getattr(self, "cache", None)
         for source in sources:
             if not isinstance(source, str) or source not in seen:
-                data = self.normalize(load_image(source, allowed))
+                raw = load_image(source, allowed)
+                hit = False
+                rkey = None
+                if lock is not None and raw_keys is not None and cache is not None:
+                    rkey = hashlib.sha256(raw).hexdigest()[:32]
+                    with lock:
+                        nkey = raw_keys.get(rkey)
+                        hit = nkey is not None and nkey in cache
+                if hit:
+                    data = raw
+                else:
+                    data = self.normalize(raw)
+                    if data is not raw and rkey is not None and lock is not None and raw_keys is not None:
+                        nkey = hashlib.sha256(data).hexdigest()[:32]
+                        with lock:
+                            raw_keys[rkey] = nkey
+                            if len(raw_keys) > 256:
+                                raw_keys.pop(next(iter(raw_keys)))
                 total += len(data)
                 if total > IMAGE_REQUEST_BYTES:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
@@ -256,7 +311,7 @@ class Vision:
         elif im.mode != "RGB":
             im = im.convert("RGB")
         out = io.BytesIO()
-        im.save(out, format="PNG")
+        im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
 
     def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
@@ -270,7 +325,7 @@ class Vision:
                     for path, _, _ in encoded:
                         f.write(path.read_bytes())
             except BaseException:                       # no partial file is left behind
-                combined.unlink(missing_ok=True)
+                _unlink_quietly(combined)
                 raise
             return combined, [n for _, n, _ in encoded]
         finally:
@@ -300,7 +355,7 @@ class Vision:
                     for path, _ in parts:
                         f.write(path.read_bytes())
             except BaseException:
-                combined.unlink(missing_ok=True)
+                _unlink_quietly(combined)
                 raise
             return combined, [r for _, r in parts]
         finally:
@@ -337,13 +392,26 @@ class Vision:
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
-        self.proc.stdin.write(f"ENCV {video} {out} {words}\n".rstrip() + "\n")
-        self.proc.stdin.flush()
+        if self.proc is None:
+            self.stopped = True
+            return ""
         try:
-            return self._readline(VISION_ENCODE_S, "the video could not be read").strip()
+            self.proc.stdin.write(f"ENCV {video} {out} {words}\n".rstrip() + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):                   # pipe broken: the sidecar stopped
+            self.stopped = True
+            self._cleanup_proc()
+            return ""
+        try:
+            line = self._readline(VISION_ENCODE_S, "the video could not be read").strip()
         except RuntimeError as e:
             self.stopped = True
+            self._cleanup_proc()
             raise ValueError(str(e)) from None
+        if not line:
+            self.stopped = True
+            self._cleanup_proc()
+        return line
 
     def _pin(self, key: str, pins: list[str]) -> None:
         self.pinned[key] = self.pinned.get(key, 0) + 1
@@ -355,7 +423,18 @@ class Vision:
         return [self._encode_one(data, pins) for data in images]
 
     def _encode_one(self, data: bytes, pins: list[str]) -> tuple[Path, int, int]:
-        key = hashlib.sha256(data).hexdigest()[:32]
+        rkey = hashlib.sha256(data).hexdigest()[:32]
+        raw_keys = getattr(self, "raw_keys", {})
+        with self.lock:
+            nkey = raw_keys.get(rkey)
+            if nkey is not None and nkey in self.cache:
+                self._pin(nkey, pins)
+                return self.cache[nkey]
+        if nkey is not None:
+            data = self.normalize(data)
+            key = hashlib.sha256(data).hexdigest()[:32]
+        else:
+            key = rkey
         with self.lock:
             self._pin(key, pins)
             if key in self.cache:
@@ -378,13 +457,26 @@ class Vision:
 
     def _enc(self, img: Path, out: Path) -> str:
         """One ENC round trip with the sidecar: its `OK <n> ...` or `ERR ...` line."""
-        self.proc.stdin.write(f"ENC {img} {out}\n")
-        self.proc.stdin.flush()
+        if self.proc is None:
+            self.stopped = True
+            return ""
         try:
-            return self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+            self.proc.stdin.write(f"ENC {img} {out}\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):                   # pipe broken: the sidecar stopped
+            self.stopped = True
+            self._cleanup_proc()
+            return ""
+        try:
+            line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
         except RuntimeError as e:                       # silent: the encoder was ended
             self.stopped = True                         # alive() is False, so the next request starts it again
+            self._cleanup_proc()
             raise ValueError(str(e)) from None
+        if not line:
+            self.stopped = True
+            self._cleanup_proc()
+        return line
 
     def _remember(self, key: str, out: Path, n: int) -> tuple[Path, int, int]:
         size = out.stat().st_size
@@ -398,23 +490,33 @@ class Vision:
             if self.cache_bytes <= VISION_CACHE_BYTES:
                 break
             path, _, size = self.cache.pop(k)
-            path.unlink(missing_ok=True)
+            _unlink_quietly(path)
             self.cache_bytes -= size
             self.videos.pop(k, None)
 
     def _quit(self):
-        if self.proc is None:
+        proc = self.proc
+        if proc is None:
             return
         try:
-            self.proc.stdin.write("QUIT\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=10)
+            if proc.poll() is None:
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+                proc.wait(timeout=10)
         except Exception:
-            self.proc.kill()
+            pass
+        self._cleanup_proc(proc)
 
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""
         self._quit()
+        if getattr(self, "_owns_log", False) and getattr(self, "_log", None) is not None:
+            try:
+                self._log.close()
+            except OSError:
+                pass
+            self._log = None
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
@@ -433,6 +535,7 @@ class EngineVision(Vision):
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
+        self.raw_keys: dict[str, str] = {}
 
     def attach(self, engine) -> None:
         self.engine = engine
@@ -461,11 +564,28 @@ class EngineVision(Vision):
     def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[Path, int, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
         keys, datas = [], {}
-        for data in images:
-            key = hashlib.sha256(data).hexdigest()[:32]
-            keys.append(key)
-            datas[key] = data
+        raw_keys = getattr(self, "raw_keys", {})
+        rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
+        need_norm = []
         with self.lock:
+            for i, (data, rkey) in enumerate(zip(images, rkeys)):
+                nkey = raw_keys.get(rkey)
+                if nkey is not None and nkey in self.cache:
+                    keys.append(nkey)
+                    datas[nkey] = data
+                elif nkey is not None:
+                    keys.append(None)
+                    need_norm.append((i, data, rkey))
+                else:
+                    keys.append(rkey)
+                    datas[rkey] = data
+        normalized = [(i, rkey, self.normalize(data)) for i, data, rkey in need_norm]
+        with self.lock:
+            for i, rkey, data in normalized:
+                key = hashlib.sha256(data).hexdigest()[:32]
+                raw_keys[rkey] = key
+                keys[i] = key
+                datas[key] = data
             for k in keys:
                 self._pin(k, pins)
             todo = [k for k in dict.fromkeys(keys) if k not in self.cache]

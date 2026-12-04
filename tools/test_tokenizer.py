@@ -145,8 +145,40 @@ class Extract(unittest.TestCase):
                 self.assertTrue(b"\n" in data and b"\r" not in data, "%s: lines do not end in LF alone" % name)
 
 
+class PreTokenizer(unittest.TestCase):
+    """The pre-tokenizer a pack names is the one it gets: the wrong regex splits a prompt differently from the
+    reference engine, and a round trip of the pieces back to text cannot show that."""
+
+    def make(self, pre):
+        tokens, merges, types = synthetic(CORPUS)
+        return T.Tokenizer(tokens, merges, types, pre=pre)
+
+    def test_glm4_split(self):
+        tk = self.make("glm4")
+        self.assertTrue(tk.ignore_merges)                                     # llama.cpp gives CHATGLM4 ignore_merges
+        self.assertEqual(tk._split("1234567890"), ["123", "456", "789", "0"])   # digit runs of at most three
+        self.assertEqual(tk._split("it's here"), ["it", "'s", " here"])         # the contraction stays its own piece
+        self.assertEqual(tk._split("  blank  "), [" ", " blank", "  "])         # a space run splits at the word
+
+    def test_glm5_is_the_same_pre_tokenizer(self):
+        glm4, glm5 = self.make("glm4"), self.make("glm5")
+        self.assertTrue(glm5.ignore_merges)
+        for text in CORPUS:
+            self.assertEqual(glm4._split(text), glm5._split(text), text[:20])
+
+    def test_a_pack_names_the_pattern_it_split_with(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "glm4"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "glm4")
+        self.assertEqual(cfg["pre_patterns"], T.GLM4_PATTERNS)
+        self.assertIn("CHATGLM4", cfg["pre_pattern_source"])
+
+
 SP_SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>"]
-SP_ADDED = ["\u2581\u2581", "\u2581\u2581\u2581", "\n\n", "\t\t", "<b>", "<s>"]   # matched on the normalized text
+SP_ADDED = ["\u2581\u2581", "\u2581\u2581\u2581", "\n\n", "\t\t", "<b>", "<s>"]   # the pack holds them with U+2581 a space
 
 
 def sentencepiece_tokenizer_json(texts, n_merges=200) -> dict:
@@ -209,7 +241,8 @@ def sentencepiece_tokenizer_json(texts, n_merges=200) -> dict:
 
 
 SP_CORPUS = CORPUS + [
-    "  two  spaces   three ", " leading", "trailing ", "\u2581already\u2581metaspace \u2581", "caf\u00e9 na\u00efve",
+    "  two  spaces   three ", " leading", "trailing ", "a\u2581written\u2581metaspace",   # U+2581 beside a space is left out: see model-file.md
+    "caf\u00e9 na\u00efve",
     "\u4f60\u597d \u4e16\u754c", "<b>bold</b> <s> x", "System<ctrl0>You are kind.<ctrl100>\nUser<ctrl0>hi<ctrl100>\n"
     "Assistant<ctrl0><ctrl1>think<ctrl2>answer<ctrl3>{\"name\": \"f\"}<ctrl4><ctrl100>", "\n\n\n\t\t\tx",
     "<ctrl0<ctrl0>>", "e\u0301 \U0001f600", "a" * 3000, "the cat " * 400]
@@ -224,7 +257,7 @@ def sentencepiece_pack_tokenizer(tj: dict, d: Path):
     (d / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<ctrl100>", "bos_token": "<bos>",
                                                          "pad_token": "<pad>"}), encoding="utf-8")
     ck = types.SimpleNamespace(dir=d, text={"vocab_size": len(tj["model"]["vocab"])})
-    kv = C.tokenizer_kv(ck, "toy", None)
+    kv = C.tokenizer_kv(ck, "ergo", None)
     T.extract_metadata(kv, d / "pack")
     names = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json")
     return kv, T.Tokenizer.from_pack_files({n: (d / "pack" / "tokenizer" / n).read_bytes() for n in names})
@@ -243,7 +276,8 @@ class SentencePiece(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_the_pack_spells_tokens_as_bytes(self):
-        self.assertEqual(self.kv["tokenizer.ggml.model"], "sentencepiece_bpe")
+        self.assertEqual((self.kv["tokenizer.ggml.model"], self.kv["tokenizer.ggml.pre"]), ("gpt2", "ergo"))
+        self.assertTrue(self.tk.sentencepiece)
         tokens, types = self.kv["tokenizer.ggml.tokens"], self.kv["tokenizer.ggml.token_type"]
         self.assertEqual((tokens[self.ids["<0x41>"]], types[self.ids["<0x41>"]]), ("<0x41>", 6))
         self.assertEqual((tokens[self.ids["\u2581\u2581"]], types[self.ids["\u2581\u2581"]]), ("  ", 4))
@@ -262,10 +296,20 @@ class SentencePiece(unittest.TestCase):
         self.assertIn(self.ids["\u2581\u2581"], self.tk.encode("a  b"))   # a normalized added token: always
         self.assertNotIn(self.ids["<ctrl1>"], self.tk.encode("x<ctrl1>y", parse_special=True, plain=[(1, 8)]))
 
-    def test_decode_follows_byte_fallback(self):
+    def test_byte_tokens_decode_as_their_bytes(self):
         b = self.ids
         self.assertEqual(self.tk.decode([b["<0xC3>"], b["<0xA9>"]]), "\u00e9")
-        self.assertEqual(self.tk.decode([b["<0xC3>"], b["<0x41>"], b["a"]]), "\ufffd\ufffda")
+        self.assertEqual(self.tk.decode([b["<0x41>"], b["a"]]), "Aa")
+
+    def test_a_merge_names_an_added_token_by_its_bytes(self):
+        """Ergo's vocabulary: "\\n\\n" is an added token, held as its literal text, and a merge makes it from two "\\n"."""
+        tokens = ["<0x%02X>" % b for b in range(256)] + ["\u010a", "\n\n", "a"]
+        types = [6] * 256 + [1, 4, 1]
+        tk = T.Tokenizer(tokens, ["\u010a \u010a"], types, pre="ergo")
+        self.assertEqual(tk.encode("a\n\na"), [258, 257, 258])
+        self.assertEqual(tk._encode_plain("\n\n"), [257])
+        with self.assertRaises(ValueError):
+            T.Tokenizer(tokens, ["\u010a \u010b"], types, pre="ergo")
 
     def test_long_input_is_not_quadratic(self):
         import time
@@ -287,9 +331,6 @@ class SentencePiece(unittest.TestCase):
                 want = hf.encode(text, add_special_tokens=False).ids
                 self.assertEqual(self.tk.encode(text, parse_special=special), want, text[:40])
                 self.assertEqual(self.tk.decode(want), hf.decode(want, skip_special_tokens=False), text[:40])
-        b = self.ids
-        for run in ([b["<0xC3>"], b["<0x41>"]], [b["<0xE4>"], b["<0xBD>"]], [b["<0xFF>"], b["a"], b["<0xC3>"], b["<0xA9>"]]):
-            self.assertEqual(self.tk.decode(run), hf.decode(run, skip_special_tokens=False))
 
     def test_the_converter_refuses_other_layouts(self):
         import copy

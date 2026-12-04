@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
 
@@ -814,10 +815,10 @@ __device__ __forceinline__ void st_async2(uint32_t dst, unsigned long long v, ui
 #endif
 
 // The top-k of block_topk_kernel on a thread-block cluster, the radix passes exchanged as a reduce-scatter. Each pass: a CTA sends bins
-// [32 o, 32 o + 32) of its histogram to CTA o as 16-bit counts; CTA o totals them and sends its slice total to every CTA;
-// all see which slice holds the threshold digit, whose owner finds the digit and sends it (with the cells above it) to
-// every CTA. The stores land on the receiver's mbarrier, so there is no cluster barrier or release fence per pass. Needs
-// a CTA's cell count under 65,536 (the host checks).
+// [32 o, 32 o + 32) of its histogram to CTA o as 16-bit block counts. CTA o expands to cells, corrects the partial
+// tail block, and sends its slice total to every CTA. All see which slice holds the threshold digit, whose owner finds
+// the digit and sends it (with the cells above it) to every CTA. The stores land on the receiver's mbarrier, so there is
+// no cluster barrier or release fence per pass. The host checks that each CTA's block count fits in 16 bits.
 // grid (CL_N, nq), cluster (CL_N, 1, 1), CL_T threads, dynamic shared memory: ceil(max_blocks / CL_N) keys
 __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* __restrict__ scores,
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
@@ -864,8 +865,9 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     const int64_t hi = lo + per < nbe ? lo + per : nbe;
     const int n = (int) (hi - lo);
     const int tail_i = (wtail > 0 && n_bid >= lo && n_bid < hi) ? (int) (n_bid - lo) : -1;
-    const float* sc = scores + qi * max_blocks + lo;
-    for (int i = t; i < n; i += CL_T) keys[i] = order_key(sc[i]);
+    const float* sc = scores + qi * max_blocks;
+    const uint32_t tail_key = wtail > 0 ? order_key(sc[n_bid]) : 0;
+    for (int i = t; i < n; i += CL_T) keys[i] = order_key(sc[lo + i]);
     for (int i = t; i < 2 * 256; i += CL_T) (&hloc[0][0])[i] = 0;
     __syncthreads();
     uint32_t prefix = 0;
@@ -883,8 +885,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 if ((k & hmask) == prefix) bin = (int) ((k >> shift) & 255);
             }
             const unsigned same = __match_any_sync(0xffffffffu, bin);
-            if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hl[bin], __popc(same) * R);
-            if (bin >= 0 && i == tail_i) atomicAdd(&hl[bin], wtail - R);
+            if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hl[bin], __popc(same));
         }
         __syncthreads();
         if (pass == 0) cl_wait();                       // phase 0 done: every CTA's shared memory is there
@@ -907,6 +908,10 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             int tj = 0;
 #pragma unroll
             for (int r = 0; r < CL_N; ++r) tj += (int) ((hin[pass][r][lane >> 1] >> ((lane & 1) * 16)) & 0xffffu);
+            tj *= R;
+            // The histogram counted the tail as a full block. Its receiving bin knows the actual weight.
+            if (wtail > 0 && (tail_key & hmask) == prefix && ((tail_key >> shift) & 255u) == rank * 32u + lane)
+                tj += wtail - R;
             int stotal = tj;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) stotal += __shfl_xor_sync(0xffffffffu, stotal, o);
@@ -1011,15 +1016,17 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
-        static int grid_of[64] = {};   // two CTAs per multiprocessor
+        static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
-        if (grid_of[dev] == 0) {
+        int gx = grid_of[dev].load(std::memory_order_acquire);
+        if (gx == 0) {
             int sms = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            grid_of[dev] = 2 * (sms > 0 ? sms : 64);
+            gx = 2 * (sms > 0 ? sms : 64);
+            grid_of[dev].store(gx, std::memory_order_release);
         }
-        const dim3 g((unsigned) grid_of[dev]);
+        const dim3 g((unsigned) gx);
         if (nq <= 2)
             launch_pdl(block_scores_rg_kernel<2>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, dead, q_idx,
                        steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
@@ -1061,27 +1068,30 @@ namespace {
 // This card runs block_scores_tc_kernel: TF32 MMA needs a recent card (an older one keeps the warp kernel), and the
 // kernel's shared memory is opted in per device (a layer split runs it on several).
 bool tc_device_ok() {
-    static int cc_major[64] = {};
+    static std::atomic<int> cc_major[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (cc_major[dev] == 0) {
-        int major = 0;
+    int major = cc_major[dev].load(std::memory_order_acquire);
+    if (major == 0) {
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        cc_major[dev] = major;
+        cc_major[dev].store(major, std::memory_order_release);
     }
-    if (cc_major[dev] < 8) return false;
+    if (major < 8) return false;
     static std::atomic<bool> attr[64];
     if (!attr[dev].load(std::memory_order_acquire)) {
-        const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
-        if (cudaFuncSetAttribute(block_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
-            cudaGetLastError();
-            return false;
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (!attr[dev].load(std::memory_order_relaxed)) {
+            const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
+            if (cudaFuncSetAttribute(block_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+                cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            attr[dev].store(true, std::memory_order_release);
         }
-        attr[dev].store(true, std::memory_order_release);
     }
     return true;
 }
@@ -1122,17 +1132,18 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     if (nq <= 0) return true;
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
     const int64_t per_cta = (max_blocks + CL_N - 1) / CL_N;
-    if (per_cta * R + R >= 65536) return false;   // the kernel's 16-bit counts: the one-CTA kernels take it
+    if (per_cta > 0xffff) return false;   // at most this many blocks can land in a single 16-bit bin
     const size_t smem = (size_t) per_cta * sizeof(uint32_t);
     const auto kern = block_topk_cluster_kernel;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not. It needs thread-block clusters (the
     // card's) AND code built for it: a build with only older code JIT-compiles their PTX, whose
     // copy of this kernel is a trap - the function's PTX version says which. `opt`: the dynamic shared memory opted in.
-    static int ok[64] = {};
-    static size_t opt[64] = {};
+    static std::atomic<int> ok[64];
+    static std::atomic<size_t> opt[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
+    int okv = ok[dev].load(std::memory_order_acquire);
+    if (okv == 0) {
         int major = 0;
         cudaFuncAttributes fa{};
         const bool code = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -1140,29 +1151,33 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
                           cudaFuncGetAttributes(&fa, kern) == cudaSuccess && fa.ptxVersion >= 90 &&
                           fa.binaryVersion >= 90;
         cudaGetLastError();
-        ok[dev] = code ? 1 : 2;
+        okv = code ? 1 : 2;
+        ok[dev].store(okv, std::memory_order_release);
     }
-    if (ok[dev] != 1) return false;
-    if (smem > opt[dev]) {   // a larger capacity: opt in, and check that a cluster of CL_N such CTAs can be resident
-        int clusters = 0;
-        cudaLaunchConfig_t q{};
-        cudaLaunchAttribute qa[1];
-        qa[0].id = cudaLaunchAttributeClusterDimension;
-        qa[0].val.clusterDim.x = CL_N;
-        qa[0].val.clusterDim.y = 1;
-        qa[0].val.clusterDim.z = 1;
-        q.gridDim = dim3(CL_N, 1, 1);
-        q.blockDim = dim3(CL_T, 1, 1);
-        q.dynamicSmemBytes = smem;
-        q.attrs = qa;
-        q.numAttrs = 1;
-        if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) !=
-                cudaSuccess ||
-            cudaOccupancyMaxActiveClusters(&clusters, kern, &q) != cudaSuccess || clusters < 1) {
-            cudaGetLastError();
-            return false;    // this capacity takes the one-CTA kernels; a smaller one may still fit
+    if (okv != 1) return false;
+    if (smem > opt[dev].load(std::memory_order_acquire)) {   // a larger capacity: opt in, and check that a cluster of CL_N such CTAs can be resident
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (smem > opt[dev].load(std::memory_order_relaxed)) {
+            int clusters = 0;
+            cudaLaunchConfig_t q{};
+            cudaLaunchAttribute qa[1];
+            qa[0].id = cudaLaunchAttributeClusterDimension;
+            qa[0].val.clusterDim.x = CL_N;
+            qa[0].val.clusterDim.y = 1;
+            qa[0].val.clusterDim.z = 1;
+            q.gridDim = dim3(CL_N, 1, 1);
+            q.blockDim = dim3(CL_T, 1, 1);
+            q.dynamicSmemBytes = smem;
+            q.attrs = qa;
+            q.numAttrs = 1;
+            if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) !=
+                    cudaSuccess ||
+                cudaOccupancyMaxActiveClusters(&clusters, kern, &q) != cudaSuccess || clusters < 1) {
+                cudaGetLastError();
+                return false;    // this capacity takes the one-CTA kernels; a smaller one may still fit
+            }
+            opt[dev].store(smem, std::memory_order_release);
         }
-        opt[dev] = smem;
     }
     cudaLaunchConfig_t cfg{};
     cudaLaunchAttribute at[2];
@@ -1870,14 +1885,17 @@ bool tp_device_ok() {
     if (!tc_device_ok()) return false;
     static std::atomic<bool> attr[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (!attr[dev].load(std::memory_order_acquire)) {
-        const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
-        if (cudaFuncSetAttribute(tp_full_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (!attr[dev].load(std::memory_order_relaxed)) {
+            const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
+            if (cudaFuncSetAttribute(tp_full_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            attr[dev].store(true, std::memory_order_release);
         }
-        attr[dev].store(true, std::memory_order_release);
     }
     return true;
 }

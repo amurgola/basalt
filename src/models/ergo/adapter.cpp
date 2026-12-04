@@ -53,10 +53,17 @@ public:
         return f;
     }
 
-    PreTokenizer pretokenizer() const override { return {"ergo", whole_text}; }
+    PreTokenizer pretokenizer() const override {
+        PreTokenizer p;
+        p.name = "ergo";
+        p.split = whole_text;
+        p.sentencepiece = true;
+        return p;
+    }
     program::GpuModes gpu_modes() const override { return {2, 0, 0}; }   // peer: a second card keeps and computes the most used experts
-    const char* model_name() const override { return "Ergo"; }
-    const char* community_quant() const override { return "NVFP4"; }
+    int max_slots() const override { return 1; }   // one conversation
+    const char* model_name(const core::Json&) const override { return "Ergo"; }
+    const char* community_quant(const core::Json&) const override { return "NVFP4"; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (a == "--diag-rows") o.diag_rows = std::atoi(args.next("--diag-rows"));

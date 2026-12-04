@@ -1,11 +1,8 @@
-// include/basalt/program/tokenizer.hpp - the BPE tokenizer the engine runs on request text.
+// include/basalt/program/tokenizer.hpp - the byte-level BPE tokenizer the engine runs on request text.
 //
 // Tables load from the pack's tokenizer files (vocab.json, merges.txt, token_type.json). encode() splits the text at
-// special-token literals, pre-tokenizes the plain spans with the model's rule, and merges each piece by lowest rank
-// first. Two models, as tools/tokenizer.py names them in tokenizer.json: byte-level BPE ("gpt2", a piece starts as its
-// bytes) and SentencePiece-style BPE ("sentencepiece_bpe": U+2581 in the text is a space, a piece starts as its
-// characters and a character outside the vocabulary as its byte tokens). The ids equal tools/tokenizer.py's. Nothing
-// here knows a GPU or an OS. One thread encodes at a time.
+// special-token literals, pre-tokenizes the plain spans with the qwen35 rules, and merges each piece by lowest rank
+// first. The ids equal tools/tokenizer.py's. Nothing here knows a GPU or an OS. One thread encodes at a time.
 #pragma once
 
 #include <cstddef>
@@ -26,18 +23,17 @@ public:
     };
 
     /// `vocab_json` is {"token text": id}, `merges_txt` one "left right" pair per line, best rank first, `types_json`
-    /// one type per id (3 control, 4 user-defined, 6 byte). False with `err` on a malformed table.
-    /// The rule that splits text into pieces: it appends the byte offsets of the pieces' ends. Set before encode().
+    /// one type per id (3 control, 4 user-defined). False with `err` on a malformed table.
+    /// The rule that splits text into pieces: byte offsets of the pieces' ends. Set before encode().
     using PreTokenize = void (*)(const char* text, size_t size, std::vector<size_t>& ends);
     void set_pretokenize(PreTokenize fn) { pretokenize_ = fn; }
     /// A piece that is itself a vocabulary entry becomes that token whole, not merged from its bytes (Hugging Face
     /// BPE's ignore_merges). Set before load().
     void set_ignore_merges(bool on) { ignore_merges_ = on; }
-    /// What a piece starts as (the pack's tokenizer.json `model`). Set before load().
-    enum class Model { ByteLevel, SentencePiece };
-    void set_model(Model m) { model_ = m; }
-    /// The model a pack's tokenizer.json names.
-    static Model model_of(std::string_view tokenizer_json);
+    /// SentencePiece's BPE (Hugging Face BPE with byte_fallback after a space -> U+2581 normalizer): a piece starts as its
+    /// characters, a character that is no vocabulary entry as its bytes' byte-fallback tokens (type 6), and U+2581 in the
+    /// text is a space. The tables then spell the space mark as a space. Set before load().
+    void set_sentencepiece(bool on) { spm_ = on; }
 
     bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err);
     bool loaded() const { return !raw_.empty(); }
@@ -51,6 +47,8 @@ public:
 
     /// The raw bytes one token stands for (empty for an id without a token).
     const std::string& token_bytes(int32_t id) const { return raw_[(size_t) id]; }
+    /// Whether `id` is a special/control token (token_type 3 or 4).
+    bool is_special(int32_t id) const { return id >= 0 && (size_t) id < special_.size() && special_[(size_t) id] != 0; }
 
 private:
     struct Merge {
@@ -74,23 +72,23 @@ private:
         uint64_t hash = 0;
         uint32_t key_off = 0, key_len = 0, ids_off = 0, ids_len = 0;   // key_len 0: empty slot
     };
+    struct HeapItem {
+        uint32_t rank;
+        uint32_t pos;
+        int32_t left;
+        int32_t right;
+        int32_t result;
+    };
 
     int32_t find_merge(int32_t left, int32_t right, uint32_t& rank) const;
     bool merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err);
-    bool piece_symbols(const uint8_t* p, size_t n, std::string& err);
-    void merge_symbols(std::vector<int32_t>& out);
     bool encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err);
-    bool encode_literals(std::string_view text, bool parse_special, const std::vector<Span>& plain,
-                         std::vector<int32_t>& out, std::string& err);
     void memo_grow();
     static void build_literals(LiteralSet& set, const std::vector<Literal>& all);
 
-    Model model_ = Model::ByteLevel;
     std::vector<std::string> raw_;          // token id -> bytes
-    int32_t byte_id_[256];                  // byte -> its single-byte token, or -1; SentencePiece: its byte token
-    std::unordered_map<uint32_t, int32_t> char_id_;   // SentencePiece: code point -> its single-character token
-    std::string normalized_;                // SentencePiece: the text with U+2581 a space, when it holds one
-    std::vector<Span> normalized_plain_;
+    std::vector<uint8_t> special_;          // 1 for control/user-defined special tokens (type 3 or 4)
+    int32_t byte_id_[256];                  // byte -> its single-byte token, or -1
     std::vector<Merge> merges_;             // open addressing, power-of-two size
     uint64_t merge_mask_ = 0;
     LiteralSet always_, all_;               // type 4 only, and types 3 and 4
@@ -102,11 +100,16 @@ private:
 
     PreTokenize pretokenize_ = nullptr;
     bool ignore_merges_ = false;
+    bool spm_ = false;
+    std::unordered_map<std::string_view, int32_t> chars_;   // sentencepiece: a one-character entry's bytes (in raw_) -> its id
     std::unordered_map<std::string_view, int32_t> whole_;   // with ignore_merges: a plain entry's bytes (in raw_) -> its id
     // scratch for the pre-tokenizer and the merger, kept between calls
     std::vector<size_t> ends_;
     std::vector<int32_t> sym_;
-    std::vector<uint32_t> rank_;
+    std::vector<int32_t> next_;
+    std::vector<int32_t> prev_;
+    std::vector<uint8_t> dead_;
+    std::vector<HeapItem> heap_;
 };
 
 }  // namespace basalt::program

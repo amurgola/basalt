@@ -47,4 +47,8 @@ void settle_trades(int32_t* table, int32_t n, const std::vector<IssuedTrade>& is
     }
 }
 
+bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes) {
+    return need_bytes > 0 && free_bytes > reserve_bytes && need_bytes <= free_bytes - reserve_bytes;
+}
+
 }  // namespace basalt::models::qwen4exp::serve

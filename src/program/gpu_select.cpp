@@ -2,6 +2,7 @@
 #include "basalt/program/gpu_select.hpp"
 
 #include "basalt/build_archs.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include "basalt/log.hpp"
 #include "basalt/platform/dynlib.hpp"
@@ -96,7 +97,9 @@ NvmlCards read_nvml() {
                 char u[96] = {0};
                 if (uuid && uuid(h, u, sizeof u) == 0) id = u;
                 int ma = 0, mi = 0;
-                if (cc && cc(h, &ma, &mi) == 0) { c.cc_major = ma; c.cc_minor = mi; }
+                const int got = cc ? cc(h, &ma, &mi) : -1;
+                if (got == 3) continue;   // NVML_ERROR_NOT_SUPPORTED: no compute capability, not a CUDA card (an NPU)
+                if (got == 0) { c.cc_major = ma; c.cc_minor = mi; }
                 MemInfo m{};
                 if (mem && mem(h, &m) == 0) c.vram = m.total;
                 unsigned width = 0, mhz = 0;
@@ -169,10 +172,10 @@ std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_maj
 
 }  // namespace
 
-// Every card runs the whole engine, on compute capability 12.0, 8.9 or 8.6 (the Ada and Ampere ports: an older build
-// compiles out what needs 9.0, FP4 tensor cores or, on 8.6, the E4M3 instructions, and the callers take plain kernels
-// there), so a main card and the other cards follow one rule in every mode. Whether this build holds device code for a
-// card is checked at start (build_archs.hpp): an older card beside a Blackwell one needs
+// Every card runs the whole engine, on this build's Blackwell compute capability, 8.9 or 8.6 (the Ada and Ampere
+// ports: an older build compiles out what needs 9.0, FP4 tensor cores or, on 8.6, the E4M3 instructions, and the callers
+// take plain kernels there), so a main card and the other cards follow one rule in every mode. Whether this build holds
+// device code for a card is checked at start (build_archs.hpp): an older card beside a Blackwell one needs
 // -DCMAKE_CUDA_ARCHITECTURES="120;89;86" (or -DPEER_ADA=ON and -DPEER_AMPERE=ON, which add 89 and 86).
 bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || basalt::arch_supported(c.cc_major, c.cc_minor); }
 bool gpu_peer_supported(const GpuCard& c) { return gpu_main_supported(c); }
@@ -214,10 +217,10 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         c.cards.clear();
         return c;
     };
-    // the main card runs the model's own kernels: sm_120, sm_89 or sm_86
+    // the main card runs the model's own kernels: this build's Blackwell capability, sm_89 or sm_86
     if (known && !gpu_main_supported(visible[(size_t) c.cards[0]]))
         return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(visible[(size_t) c.cards[0]]) +
-                      "; the main card must be sm_120, sm_89 or sm_86");
+                      "; the main card must be " + core::cuda_cc_name() + ", sm_89 or sm_86");
     // what the settings say about the number of cards
     const size_t count = c.cards.size();
     const std::string mode_text = gpu_mode_name(mode);
@@ -251,12 +254,12 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         for (double v : shares) sum += v;
         for (double v : shares) c.shares.push_back(v / sum);
     }
-    // the cards after the main one: sm_120, sm_89 or sm_86 in every mode
+    // the cards after the main one: this build's Blackwell capability, sm_89 or sm_86 in every mode
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         if (!gpu_peer_supported(g))
             return refuse("gpu-mode " + mode_text + ": " + gpu_label(visible, c.cards[idx]) + " is " + arch_name(g) +
-                          "; every card must be sm_120, sm_89 or sm_86");
+                          "; every card must be " + core::cuda_cc_name() + ", sm_89 or sm_86");
     }
     return c;
 }
