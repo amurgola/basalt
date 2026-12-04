@@ -3,7 +3,7 @@
 Amazon's Ergo, from the NVFP4 release `Tesseract3D/Ergo-NVFP4`. Architecture id `ergo`, code in `src/models/ergo`.
 
 **Status (2026-12-03): experimental. It runs the released weights and answers correctly; it writes about one token a
-second on one card, up to 1.9 with a second card and a Gen5 drive.** Not in a release, no published pack.
+second on one card, up to 1.9 with a second card and a Gen5 drive.** In this fork's releases from 0.5.7 Luma 3; no published pack.
 
 ## Measured
 
