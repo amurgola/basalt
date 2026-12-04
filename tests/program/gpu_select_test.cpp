@@ -299,7 +299,9 @@ int main() {
         CHECK(basalt::arch_list_has("120a-real,89-real", 12, 0) && basalt::arch_list_has("120a-real,89-real", 8, 9));
         CHECK(!basalt::arch_list_has("120,89", 8, 6) && !basalt::arch_list_has("120,89", 9, 0));
         CHECK(basalt::arch_list_has("120,89,86", 8, 6) && basalt::arch_list_has("120a-real,89-real,86-real", 8, 6));
-        CHECK(basalt::arch_supported(12, 0) && basalt::arch_supported(8, 9) && basalt::arch_supported(8, 6));
+        // this build's Blackwell capability: 12.0, or 12.1 in an arm64 build
+        CHECK(basalt::arch_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
+        CHECK(basalt::arch_supported(8, 9) && basalt::arch_supported(8, 6));
         CHECK(!basalt::arch_supported(8, 0) && !basalt::arch_supported(7, 5) && !basalt::arch_supported(9, 0));
         CHECK(!basalt::arch_list_has("", 12, 0) && !basalt::arch_list_has("1200", 12, 0));
         CHECK(basalt::build_has_arch(12, 0) == basalt::arch_list_has(basalt::build_archs(), 12, 0));
