@@ -35,7 +35,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     float* beta = v_.beta_L_ + (size_t) gi * MT * HV;
     PdlScope ps(pdl);   // the layer's GDN kernels, after the hc read
     if (gs_split) {   // CUDA0's key heads in place (dec_gdn_rec's head map); the peer's arrive in the combine
-        const GsLayer& GL = v_.gs_layers_[(size_t) gi];
+        const GsLayer& GL = v_.gs_layers_[(size_t) (gi - gdn_first)];
         const int C0 = (int) (C / HK * v_.gs_nk0_), Z0 = (int) (ZV / HK * v_.gs_nk0_);
         // compute capability 8.9 has neither the pair kernel (bulk copies) nor the one-launch recurrence (clusters):
         // qkv and z as two projections, then the split recurrence and the norm (dec_gdn.hpp: the same bits as
