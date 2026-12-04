@@ -2,6 +2,7 @@
 #include "basalt/program/grammar/guard.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <unordered_map>
@@ -70,18 +71,19 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
             if (id < 0 || (size_t) id >= n_vocab) continue;
             const int ty = types[(size_t) id];
             std::string& b = bytes[(size_t) id];
-            if (blocks && (ty == 3 || ty == 4)) {   // a reply of blocks: its tokens may be control tokens
-                if (key == form.header) out.block_header = (int32_t) id;
+            if (ty == 3 || ty == 4) {   // a reply's tags may be control tokens
+                if (blocks && key == form.header) out.block_header = (int32_t) id;
                 else if (key == form.think_open) out.think_open = (int32_t) id;
                 else if (key == form.think_close) out.think_close = (int32_t) id;
-                else if (key == form.answer_open) out.answer_open = (int32_t) id;
+                else if (blocks && key == form.answer_open) out.answer_open = (int32_t) id;
             }
-            if (ty == 3 || ty == 5 || ty == 6) continue;   // control, unused and byte entries never appear as text
+            if (ty == 3 || ty == 5) continue;   // control and unused entries never appear as text
+            if (ty == 6) {   // a byte-fallback token, <0xXX>: that byte
+                if (key.size() == 6 && key.compare(0, 3, "<0x") == 0) b.assign(1, (char) std::strtoul(key.substr(3, 2).c_str(), nullptr, 16));
+                continue;
+            }
             if (ty == 4) {
                 b = key;   // an added token keeps its literal text
-                if (blocks) continue;
-                if (key == form.think_open) out.think_open = (int32_t) id;
-                else if (key == form.think_close) out.think_close = (int32_t) id;
                 continue;
             }
             for (size_t i = 0; i < key.size();) {

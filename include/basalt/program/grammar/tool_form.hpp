@@ -18,6 +18,8 @@ struct ToolForm {
     /// The arguments as one JSON object of the tool's parameter schema (the param_* fields unused): fn_open NAME fn_mid
     /// ARGUMENTS fn_close, "{name}" in fn_mid standing for the name as a JSON string.
     bool json_args = false;
+    /// With json_args: the name is written only where fn_mid's "{name}" puts it, not after fn_open as well.
+    bool json_name_only = false;
 };
 
 /// The running model's form; a tool grammar is refused until a model set it.

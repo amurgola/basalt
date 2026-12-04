@@ -46,6 +46,28 @@ static PackVocab load_blocks() {
     return pv;
 }
 
+// think tags that are control tokens, and byte-fallback tokens: ids 0 { 1 } 2 <ctrl1> 3 <ctrl2> 4 <ctrl100>
+// 5 <0xC3> 6 <0xA9>
+static void control_think_tags_and_byte_tokens() {
+    ReplyForm f;
+    f.think_open = "<ctrl1>";
+    f.think_close = "<ctrl2>";
+    set_reply_form(f);
+    PackVocab pv;
+    std::string err;
+    CHECK(vocab_from_pack("{\"{\": 0, \"}\": 1, \"<ctrl1>\": 2, \"<ctrl2>\": 3, \"<ctrl100>\": 4, \"<0xC3>\": 5, \"<0xA9>\": 6}",
+                          "[1, 1, 3, 3, 3, 6, 6]", 7, {4}, pv, err));
+    set_reply_form(ReplyForm());
+    CHECK(pv.think_open == 2 && pv.think_close == 3);
+    CHECK(pv.vocab->bytes(2).empty());
+    CHECK(pv.vocab->bytes(5) == "\xC3" && pv.vocab->bytes(6) == "\xA9");
+    Guard g(pv);
+    const int64_t prompt[] = {0, 2};   // the prompt opens a thought: the reply thinks, then answers under the grammar
+    CHECK(g.begin(R"({"kind":"json_object"})", prompt, 2, err) && g.on());
+    const int32_t reply[] = {5, 6, 3, 0, 1};
+    CHECK(g.scan(reply, 5, 0) == -1);
+}
+
 static PackVocab load() {
     PackVocab pv;
     std::string err;
@@ -73,6 +95,7 @@ struct Draws {
 
 int main() {
     set_test_tool_form();
+    control_think_tags_and_byte_tokens();
     const PackVocab pv = load();
     CHECK(pv.vocab->bytes(0) == "{");
     CHECK(pv.vocab->bytes(2) == "\"a\"");

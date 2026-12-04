@@ -479,9 +479,36 @@ static void test_json_args() {
     set_tool_form(saved);
 }
 
+// JSON arguments with the name inside the object only: OPEN{"name":NAME,"arguments":{...}}CLOSE.
+static void test_json_name_only() {
+    ToolForm f;
+    f.call_open = "<c3>";
+    f.fn_mid = "{\"name\":{name},\"arguments\":";
+    f.fn_close = "}";
+    f.call_close = "<c4>";
+    f.json_args = true;
+    f.json_name_only = true;
+    f.trigger = "<c3>";
+    const ToolForm saved = tool_form();
+    set_tool_form(f);
+    std::string err;
+    const char* tools = R"([{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}},{"name":"ping"}])";
+    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
+    CHECK(g);
+    if (g) {
+        CHECK(call_ok(g, "<c3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}<c4>"));
+        CHECK(call_ok(g, "<c3>{\"name\":\"ping\",\"arguments\":{}}<c4>"));
+        CHECK(!pre(g, "<c3>get_weather"));                                      // no name before the object
+        CHECK(!pre(g, "<c3>{\"name\":\"pong\""));                              // a declared tool only
+        CHECK(!pre(g, "<c3>{\"name\":\"get_weather\",\"arguments\":{}"));     // city is required
+    }
+    set_tool_form(saved);
+}
+
 int main() {
     set_test_tool_form();
     test_json_args();
+    test_json_name_only();
     test_request();
     test_scalars();
     test_enum_const();

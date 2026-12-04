@@ -321,7 +321,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             const std::string quoted = json_string(nm->s).dump();
             for (size_t p = mid.find("{name}"); p != std::string::npos; p = mid.find("{name}", p + quoted.size()))
                 mid.replace(p, 6, quoted);
-            fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
+            const std::string head = form.json_name_only ? form.fn_open + mid : form.fn_open + nm->s + mid;
+            fns.push_back(c.add_rule(fn_id, literal(head) + " " + args + " " + literal(form.fn_close)));
             continue;
         }
         std::vector<std::string> req_items, opt_items;
