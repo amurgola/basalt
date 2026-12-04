@@ -550,6 +550,15 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
+// The split form of rec_tree32_kernel, a dense window of up to 32 rows (no thread-block clusters): its shared memory is
+// past the static limit, so dynamic and opted in
+template<int NJ>
+__global__ void __launch_bounds__(S) rec_split_tree32_kernel(const DecRecArgs a, int T) {
+    extern __shared__ __align__(16) unsigned char dyn_smem[];
+    auto& sm = *reinterpret_cast<RecSmem<NJ, 32, true, false>*>(dyn_smem);
+    rec_block<32, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+}
+
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
                                                size_t off_c, size_t off_hv) {
@@ -761,14 +770,31 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
-        mapped_heads(a) < 1) {
+    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;   // dec_gdn_rec's dense window past kDecMaxT rows
+    if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
+        a.h_v % a.h_k != 0 || !a.o || mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    if (n_tok > kDecMaxT) {
+        constexpr size_t smem = sizeof(RecSmem<20, 32, true, false>);
+        static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+        if (!raised[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(rec_split_tree32_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) !=
+                cudaSuccess) {
+                basalt::log::error("basalt", "dec_gdn_rec_split: shared-memory opt-in failed");
+                std::exit(1);
+            }
+            raised[dev].store(true, std::memory_order_release);
+        }
+        launch_pdl(rec_split_tree32_kernel<20>, grid, block, smem, s, a, n_tok);
+    } else {
+        by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
 }
