@@ -133,7 +133,8 @@ def _expert_job(args):
             at = off + e0 * count
             f.seek(at)
             data = np.frombuffer(f.read(count * n), np.uint8)
-            os.posix_fadvise(f.fileno(), at, count * n, os.POSIX_FADV_DONTNEED)   # read once: keep it out of the cache
+            if hasattr(os, "posix_fadvise"):   # read once: keep it out of the cache, where the platform can
+                os.posix_fadvise(f.fileno(), at, count * n, os.POSIX_FADV_DONTNEED)
         if data.size != count * n:
             return None
         return data.reshape(n, *shape)
