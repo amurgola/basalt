@@ -63,6 +63,10 @@ struct CommonOptions {
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
+    /// --expert-profile-save, for the models that learn a placement as they run: the file they save it to as a profile,
+    /// on exit and every `expert_profile_save_min` minutes between requests (0: on exit only); empty means nowhere.
+    std::string expert_profile_save;
+    double expert_profile_save_min = 10.0;
     /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session and the KV state, minus
     /// this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
