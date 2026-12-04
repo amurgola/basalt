@@ -251,3 +251,35 @@ python3 tools/convert/convert.py --checkpoint Inkling-2-Mini --out Inkling-2-Min
   ranges, the loop's passes, the experts) and its license; the pretokenizer is the checkpoint's o200k split.
 - 18.38 GiB: experts 14.71, `gguf` 3.03 (drafter included), vision 0.60. Every rounding is deterministic and runs once, in pieces by
   worker processes. How each tensor rounds and what it costs in quality: [precision](precision/inkling2.md).
+
+## Ergo pack
+
+From Amazon's NVFP4 release of Ergo alone (`part-NNNNN.safetensors` shards named by `model.safetensors.index.json`, `config.json`,
+`generation_config.json`, the tokenizer files, the chat template, `README.md` and `LICENSE.md`).
+[checkpoint_ergo.py](../tools/convert/checkpoint_ergo.py) is what `convert.py --checkpoint` runs on a checkpoint of model type
+`ergo`; it refuses a configuration this layout does not cover (a global attention scale, a latent MoE, routing other than
+`sigmoid_topk`, no expert output norm, NVFP4 groups other than 16).
+
+```sh
+python3 tools/convert/convert.py --checkpoint Ergo-NVFP4 --out Ergo-NVFP4.basalt --name "Ergo"
+```
+
+- `experts` and `experts.layout`: per MoE layer its experts back to back, each blob up then down as NVFP4 (type 40) rows, the E2M1
+  codes and E4M3 scales of every 16 values bit for bit, regrouped into 64-value blocks; no tail. `experts.layout` has one
+  `layer 40 40 offset blob_bytes` line per MoE layer, the offset from the section's start.
+- `gguf`: every other tensor, F32 and BF16 values as stored: token embedding F32, output head BF16, the router (`gate_kernel`,
+  stored [in, out]) transposed to F32 `ffn_gate_inp`, the shared expert's kernels transposed, and `ffn_exp_scale` F32 [2, experts]
+  holding each expert's up and down `weight_scale_2`. Each residual gate `w` becomes two F32 vectors computed in float64 and rounded
+  once: `*_post_norm = post_*_norm * sigmoid(w)` and `*_resid_scale = sqrt(1 + sigmoid(w)) * exp(-0.5 softplus(w))`.
+- `meta`: `arch` `ergo`, `geometry` (the `ergo.*` keys without the prefix), `tensors`, `license` (with `LICENSE.md`'s text),
+  `hf_config`. The tokenizer is model `sentencepiece_bpe` (below).
+- Experts are regrouped by worker processes, four experts to a job (about 150 MB on the full model), at most two jobs per
+  worker waiting to be written; each shard is read once.
+
+## Tokenizer models
+
+`tokenizer/tokenizer.json` names the model the server and the engine run. `gpt2` is byte-level BPE behind the pack's pre-tokenizer.
+`sentencepiece_bpe` is Hugging Face's BPE with byte fallback behind a normalizer that writes a space as U+2581: no pre-tokenizer,
+a piece starts as its characters, a character outside the vocabulary as its byte tokens `<0xXX>` (type 6). Its tokens are spelled
+in the pack as the byte-level spelling of the text they stand for, so readers of the vocabulary take their bytes alike.
+`tests/program/tokenizer_parity.py --hf TOKENIZER_JSON` checks both tokenizers against Hugging Face's `tokenizers`.

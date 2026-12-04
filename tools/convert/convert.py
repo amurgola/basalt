@@ -861,7 +861,7 @@ def main():
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
     ap.add_argument("--checkpoint", metavar="DIR",
                     help="an NVFP4 or FP4-Local safetensors checkpoint: with --sections-from, the language model is read from it; "
-                         "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35 or inkling2 pack")
+                         "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35, inkling2 or ergo pack")
     ap.add_argument("--dense-q8-0", action="store_true",
                     help="with --checkpoint and --sections-from: Q8_0 projections instead of Q6_K")
     ap.add_argument("--stream-shards", action="store_true",
@@ -926,6 +926,12 @@ def main():
                 ap.error("--drafter and --head go with a qwen35 checkpoint; Inkling 2 carries its drafter")
             import checkpoint_inkling2 as I
             I.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "ergo":
+            if a.drafter or a.head:
+                ap.error("--drafter and --head go with a qwen35 checkpoint; Ergo has no drafter")
+            import checkpoint_ergo as E
+            E.build(a, Job, fingerprint, die)
             return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)

@@ -30,7 +30,7 @@ import numpy as np
 import model_sections as S
 
 NVFP4 = S.NVFP4
-UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
+UNUSED, NORMAL, CONTROL, USER_DEFINED, BYTE = 5, 1, 3, 4, 6
 # The pre-tokenizer split of the qwen35 vocabulary as Hugging Face tokenizers writes it.
 QWEN35_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
                    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
@@ -596,22 +596,80 @@ def f32(v) -> float:
     return float(np.float32(v))
 
 
-def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_HF_SPLIT,
+SENTENCEPIECE_BPE = "sentencepiece_bpe"   # tools/tokenizer.py's name for the SentencePiece-style BPE
+METASPACE = "▁"
+_BYTE_TOKEN = re.compile(r"<0x[0-9A-F]{2}>")
+
+
+def _check_sentencepiece(tj: dict) -> None:
+    """Refuses a tokenizer.json that is not the SentencePiece-style BPE tools/tokenizer.py runs: a BPE over characters
+    with byte fallback, a normalizer that writes a space as U+2581 and nothing else, no pre-tokenizer, a decoder that
+    undoes the two, and added tokens matched on the raw text exactly when they are special."""
+    model = tj["model"]
+    want = {"dropout": None, "continuing_subword_prefix": None, "end_of_word_suffix": None, "ignore_merges": False}
+    for k, v in want.items():
+        if model.get(k) != v:
+            raise S.ConvertError(f"tokenizer.json: model.{k} = {model.get(k)!r}; the SentencePiece-style BPE takes {v!r}")
+    if tj.get("normalizer") != {"type": "Replace", "pattern": {"String": " "}, "content": METASPACE}:
+        raise S.ConvertError("tokenizer.json: the normalizer is not the one Replace of a space by U+2581")
+    if tj.get("pre_tokenizer") is not None:
+        raise S.ConvertError("tokenizer.json: a byte-fallback BPE with a pre-tokenizer")
+    dec = [d.get("type") for d in (tj.get("decoder") or {}).get("decoders", [])]
+    if dec != ["Replace", "ByteFallback", "Fuse"]:
+        raise S.ConvertError(f"tokenizer.json: the decoder is {dec}, not Replace (U+2581), ByteFallback, Fuse")
+    missing = [b for b in range(256) if f"<0x{b:02X}>" not in model["vocab"]]
+    if missing:
+        raise S.ConvertError(f"tokenizer.json: byte fallback without the byte tokens of {missing[:4]}")
+    for a in tj.get("added_tokens", []):
+        if a.get("lstrip") or a.get("rstrip") or a.get("single_word"):
+            raise S.ConvertError(f"tokenizer.json: added token {a['content']!r} strips or matches whole words")
+        if bool(a.get("special")) == bool(a.get("normalized")):
+            raise S.ConvertError(f"tokenizer.json: added token {a['content']!r} is special and normalized, or neither")
+        if a.get("special") and (" " in a["content"] or METASPACE in a["content"]):
+            raise S.ConvertError(f"tokenizer.json: special token {a['content']!r} holds a space")
+
+
+def _sentencepiece_spelling(tj: dict):
+    """How the SentencePiece-style BPE's texts go into the pack: a token as the byte-level spelling of the text it stands
+    for (U+2581 a space), so every reader of the pack's vocabulary takes its bytes as it does a byte-level BPE's; a byte
+    token (<0xXX>) as it is; an added token as its literal (a normalized one with U+2581 a space)."""
+    import tokenizer as T
+
+    def spell(text: str) -> str:
+        if " " in text:
+            raise S.ConvertError(f"tokenizer.json: the token {text!r} holds a space")
+        return "".join(T.BYTE_TO_UNICODE[b] for b in text.replace(METASPACE, " ").encode("utf-8"))
+
+    def literal(a: dict) -> str:
+        return a["content"].replace(METASPACE, " ") if a.get("normalized") else a["content"]
+    return spell, literal
+
+
+def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str | None = QWEN35_HF_SPLIT,
                  n_vocab: int | None = None) -> dict:
     """The tokenizer as GGUF metadata (llama.cpp's gpt2 conversion): ids without a token become `[PADn]` (unused),
     added tokens are control tokens when marked special or written `<|...|>`, other added tokens user-defined.
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
-    for it; `n_vocab` the ids kept (default the config's vocab_size)."""
+    for it; `n_vocab` the ids kept (default the config's vocab_size). `split` None: the SentencePiece-style BPE
+    (`_check_sentencepiece`), written as `_sentencepiece_spelling` says, its byte tokens of type BYTE."""
     d = ck.dir
     tj = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
     tcfg = json.loads((d / "tokenizer_config.json").read_text(encoding="utf-8"))
     model = tj.get("model", {})
     if model.get("type") != "BPE":
         raise S.ConvertError(f"tokenizer.json: a {model.get('type')} model; only byte-level BPE is converted")
-    pre = tj.get("pre_tokenizer") or {}
-    splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
-    if splits != [split]:
-        raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
+    sentencepiece = split is None
+    if sentencepiece:
+        _check_sentencepiece(tj)
+        spell, literal = _sentencepiece_spelling(tj)
+    else:
+        if model.get("byte_fallback"):
+            raise S.ConvertError(f"tokenizer.json: a byte-fallback BPE, not the {pre_name} byte-level one")
+        pre = tj.get("pre_tokenizer") or {}
+        splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
+        if splits != [split]:
+            raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
+        spell, literal = (lambda t: t), (lambda a: a["content"])
     n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
     rev = {int(i): t for t, i in model["vocab"].items()}
     added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
@@ -626,13 +684,17 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
             types.append(UNUSED)
             continue
         t = rev[i]
-        tokens.append(t)
         if i in added:
             special = added[i].get("special") or (t.startswith("<|") and t.endswith("|>"))
+            tokens.append(literal(added[i]))
             types.append(CONTROL if special else USER_DEFINED)
+        elif sentencepiece and _BYTE_TOKEN.fullmatch(t):
+            tokens.append(t)
+            types.append(BYTE)
         else:
+            tokens.append(spell(t))
             types.append(NORMAL)
-    merges = [m if isinstance(m, str) else " ".join(m) for m in model["merges"]]
+    merges = [" ".join(spell(p) for p in (m.split(" ") if isinstance(m, str) else m)) for m in model["merges"]]
     ids = {t: i for i, t in enumerate(tokens)}
 
     def token_id(key):
@@ -641,7 +703,8 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
         return ids.get(v) if v else None
 
     gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
-    kv = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": pre_name, "tokenizer.ggml.tokens": tokens,
+    kv = {"tokenizer.ggml.model": SENTENCEPIECE_BPE if sentencepiece else "gpt2", "tokenizer.ggml.pre": pre_name,
+          "tokenizer.ggml.tokens": tokens,
           "tokenizer.ggml.token_type": types, "tokenizer.ggml.merges": merges}
     eos, pad = token_id("eos_token"), token_id("pad_token")
     bos = token_id("bos_token")
