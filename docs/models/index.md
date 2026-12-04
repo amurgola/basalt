@@ -25,3 +25,5 @@ file and picks the chat format, tool syntax and thinking switch. Several models 
 | `basalt-bench --quality` | yes | yes, one row per window | yes | yes | yes |
 | Guide | [guide](qwen38-flash-next.md) | [guide](deepseek41.md) | [guide](qwen38-27b.md) | [guide](hy4-flash.md) | [guide](inkling2.md) |
 | Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/deepseek41.md) | [precision](../precision/qwen38-27b.md) | [precision](../precision/hy4-flash.md) | [precision](../precision/inkling2.md) |
+
+**Experimental: Ergo** (`ergo`, [guide](ergo.md)). Amazon's 1.1 trillion parameter model, built into a pack from the NVFP4 release with `convert.py`. Its experts (567 GiB) stay in RAM and in the file, so it writes about one token a second; one card, or a second one that computes the most used experts (`gpu-mode peer`), one conversation, no drafter, no images.
