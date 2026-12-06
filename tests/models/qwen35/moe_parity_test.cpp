@@ -117,10 +117,9 @@ int main(int argc, char** argv) {
     for (int e = 0; e < E; ++e) blobs[(size_t) e] = (unsigned long long) (uintptr_t) (dev + (size_t) e * blob);
     CK(cudaMemcpy(dblobs, blobs.data(), blobs.size() * 8, cudaMemcpyHostToDevice));
     const auto run_tiles = [&](int n, float* dy) {
-        moe::expert_rows(dx, n, H, dxh, nullptr);
         basalt::kernels::moe_plan(didx, n, K, E, dblobs, dptr, dstart, dng, ddst, dtok, nullptr);
         const moe::TilePlan tp{dptr, dstart, dng, ddst, dtok, n * K};
-        moe::gate_up_tile(ex, tp, dxh, dhw, nullptr);
+        moe::gate_up_tile(ex, tp, dx, n, dxh, dhw, nullptr);
         moe::down_tile(ex, tp, dhw, dy, nullptr);
         return cudaDeviceSynchronize() == cudaSuccess;
     };
