@@ -1,8 +1,8 @@
 // tests/kernels/hc_read_ada_parity.cpp - the hc read's persistent kernel on compute capability 8.9 (hc_read_ada.cu)
-// against the three kernels it replaces (hc8_gr_read_multi), bit for bit on every output, with real geometry and random
+// against the two kernels it replaces (hc8_gr_read_multi), bit for bit on every output, with real geometry and random
 // inputs: T 1..8, with and without the pending write and the inject rows, R updated in place and apart, the device's
 // grid and smaller ones.  Then the time per read in a graph of 48 reads, hot (one set of matrices) and cold (distinct
-// sets over more than L2 holds), next to the three kernels; then the kernel's phase times.
+// sets over more than L2 holds), next to the two kernels; then the kernel's phase times.
 //
 //     build/hc_read_ada_parity [iters] [--bench-only]
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     int bad = 0;
     if (!bench_only) {
         K::FusedGrArgs fa[TM];
-        for (const int gr : {0, 64, 20}) {
+        for (const int gr : {0, 64, 40}) {
             K::hc_read_ada_test_grid(gr);
             for (const bool apply : {true, false}) for (const bool apart : {false, true}) for (const bool inject : {true, false}) {
                 if (apart && !apply) continue;
@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
                     fill_args(fa, T, hot, b, apply, apart, inject, b.ip0, b.inj);
                     if (!K::hc_read_ada_supported(fa, T)) { std::printf("not supported: T=%d\n", T); ++bad; continue; }
                     reset();
-                    if (!K::hc8_gr_read_multi(fa, T, N, HC, s)) { std::printf("no three-kernel read\n"); return 1; }
+                    if (!K::hc8_gr_read_multi(fa, T, N, HC, s)) { std::printf("no two-kernel read\n"); return 1; }
                     CK(cudaStreamSynchronize(s));
                     const auto ref = snap(T);
                     for (int it = 0; it < iters; ++it) {
@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
                             for (size_t j = 0; j < ref[k].size(); ++j) { const size_t df = ref[k][j] != g[k][j]; tot += df; perk[k] += df; }
                     }
                 }
-                std::printf("grid %3d apply %d R %s inject %d: T1-T%d x%d vs the three kernels: %zu differing bytes\n", gr, apply,
+                std::printf("grid %3d apply %d R %s inject %d: T1-T%d x%d vs the two kernels: %zu differing bytes\n", gr, apply,
                             apart ? "apart   " : "in place", inject, TM, iters, tot);
                 if (tot) {
                     std::printf("  by output:");
@@ -218,9 +218,9 @@ int main(int argc, char** argv) {
         // two rounds, modes rotated
         const double t0 = time_graph(false, cold_run, T), a0 = time_graph(true, cold_run, T);
         const double a1 = time_graph(true, cold_run, T), t1 = time_graph(false, cold_run, T);
-        const double three = (t0 + t1) / 2, ada = (a0 + a1) / 2;
-        std::printf("T=%d %s (us per read, graph of 48): three kernels %.2f, kernel %.2f (%.1f%%)\n", T, cold_run ? "cold" : "hot ",
-                    three, ada, 100.0 * ada / three);
+        const double two = (t0 + t1) / 2, ada = (a0 + a1) / 2;
+        std::printf("T=%d %s (us per read, graph of 48): two kernels %.2f, kernel %.2f (%.1f%%)\n", T, cold_run ? "cold" : "hot ",
+                    two, ada, 100.0 * ada / two);
     }
 
     // the kernel's phases, in us after the first CTA's start; first / median / last over the CTAs, median over the reads
