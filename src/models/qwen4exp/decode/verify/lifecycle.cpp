@@ -137,7 +137,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const int mid_ada = exp_flag("mid_ada", 1);   // 0 the separate kernels, 2 the mid chain with z on dense_tc
     basalt::kernels::mid_chain_ada_enable(mid_ada == 1 || mid_ada == 2, mid_ada == 2);
     basalt::kernels::mid_chain_init();
-    basalt::kernels::hc_read_ada_enable(exp_flag("hc_ada", 1) != 0);   // 0 hc8_gr's three kernels on 8.9
+    // 1: hc_read_ada's persistent kernel on 8.9. It keeps hc8_gr's earlier arithmetic (rs inside the down sums), so its
+    // windows no longer have the bits of hc8_gr's, which batch windows take: off unless asked for
+    basalt::kernels::hc_read_ada_enable(exp_flag("hc_ada", 0) != 0);
     basalt::kernels::hc_read_ada_init();
     solo_stage_ = exp_flag("solo_stage", 0) != 0;   // 1: solo windows send a share of the CPU misses over PCIe too
     // dm_route_ada=0: the route's one kernel on 8.9

@@ -128,7 +128,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
         }
-        // compute capability 8.9: one persistent kernel with these bits; it needs every SM, so no side branch beside it
+        // compute capability 8.9 with --exp hc_ada=1: one persistent kernel on hc8_gr's earlier arithmetic; it needs
+        // every SM, so no side branch beside it
         if (!v_.prof_on_ && !v_.batch_rec_ && !ple_open && !lz_open && hc_read_ada_supported(fa.data(), n)) {
             if (l2a_open) {
                 cudaStreamWaitEvent(cs, v_.l2a_join_, 0);
