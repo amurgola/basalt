@@ -25,6 +25,7 @@
 // epilogue arithmetic; stages of 64 K filled by cp.async from every thread, and the BF16 outputs go straight from the
 // accumulators.  Its products are exact; its sums run in another order than the block-scaled mma's.
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "basalt/kernels/tma_device.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -44,6 +45,7 @@
 #endif
 
 namespace basalt::prefill::fp8 {
+using basalt::kernels::tma_device;
 namespace {
 
 constexpr int BT = 128, BR = 256, BK = 128, ST = 2;     // tokens, weight rows, K per stage, stages
@@ -675,24 +677,6 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
     std::memcpy(out, &m, sizeof m);
 }
 }  // namespace
-
-// the current device has TMA and the block-scaled mma (compute capability 9.0 and up: the build's 12.0), per device
-static bool tma_device() {
-    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return true; }
-    signed char k = known[dev].load(std::memory_order_acquire);
-    if (k == 0) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return true;
-        }
-        k = major >= 9 ? 2 : 1;
-        known[dev].store(k, std::memory_order_release);
-    }
-    return k == 2;
-}
 
 // gemm_segmented below compute capability 9.0 (the checks done)
 static void gemm_ada(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, cudaStream_t stream) {

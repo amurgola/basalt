@@ -4,6 +4,7 @@
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/prefill/q8_gemm.hpp"
+#include "basalt/kernels/tma_device.hpp"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -689,24 +690,6 @@ __global__ __launch_bounds__(WT * WR * 32, MIN_BLOCKS) void gemm_ada_kernel(cons
 #endif
 }
 
-// the current device has TMA and mbarrier transaction counts (compute capability 9.0+), per device
-bool tma_device() {
-    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return true; }
-    signed char k = known[dev].load(std::memory_order_acquire);
-    if (k == 0) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return true;
-        }
-        k = major >= 9 ? 2 : 1;
-        known[dev].store(k, std::memory_order_release);
-    }
-    return k == 2;
-}
-
 // gemm_segmented below compute capability 9.0, on segments it has checked: the tile size it picked (large: 128x128)
 void gemm_ada(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, bool large,
               void* stream) {
@@ -826,7 +809,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const bool use_128 = (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
     const int bt = use_128 ? 128 : 64;
     const int br = use_128 ? 128 : 64;
-    if (!tma_device()) {   // below compute capability 9.0: the same tiles, loaded with cp.async
+    if (!kernels::tma_device()) {   // below compute capability 9.0: the same tiles, loaded with cp.async
         gemm_ada(seg, nseg, w_cols, act, rows, epi, use_128, stream);
         return;
     }
