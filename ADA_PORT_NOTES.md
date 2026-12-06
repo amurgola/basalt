@@ -288,8 +288,10 @@ the fallback so the trap is never launched.
   | DFlash 2, 1 slot (96 %)     |  209 |    463 |   198 | 11,780 | 11,720 |
   | Drafter off, 1 slot (100 %) |  153 |    157 |   158 | 13,281 | 15,066 |
 
-- Drafts accepted 66 / 95 / 60 %. Against the 5090 (400 W): decoding 0.43-0.54x, prompts 0.36-0.41x (MMQ experts).
-  Greedy text the same with drafting on and off at one placement. 64K reads beat 16K (~0.2 s a read; not traced).
+- Drafts accepted 66 / 95 / 60 %; against the 5090 (400 W) decoding 0.43-0.54x, prompts 0.36-0.41x; greedy the same
+  with drafting on and off at one placement. A 16K read keeps the GPU 91-96 % busy (nsys): MMQ experts 41 % (products
+  25, quantize, gather, SwiGLU, combine 16), int8 projections, attention, hyper-connections 13-14 % each. Each read
+  lends expert slots to its buffers and refills them before the first token (CLI 4.19 GiB, 173 ms): 64K beats 16K.
 - A served model makes up to 64 slots unless `max-running` caps them: here they take 3.9 GiB of the experts' room,
   so a single user is faster with `max-running` 1 (the table's first two rows).
 
