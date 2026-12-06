@@ -45,10 +45,10 @@ the fallback so the trap is never launched.
   turns it off. Development A/Bs at 450 W: +0.7% and +1.5% decode (token-weighted), 21 of 24 paired runs faster;
   greedy output unchanged.
 - Fused HC read and the sm_120 mid chain: already off unless the device major is 12 (hc_fused.cu `hc_fused_supported`).
-- HC read: on 8.9 one persistent kernel, `k_hc_ada` (hc_read_ada.cu), bitwise equal to hc8_gr's three kernels, when no
-  side branch is open, after a join on the L2 read-ahead. `--exp hc_ada=0` runs the three kernels. The router, the q8_1
-  rows and the draft graphs stay outside it. Development A/B at 450 W, per-window log on, a download running: +3.17%
-  decode (token-weighted) over `hc_ada=0`, faster on conv, struct and prose (HC_READ_ADA_PLAN.md).
+- HC read: on 8.9 one persistent kernel, `k_hc_ada` (hc_read_ada.cu), bitwise equal to hc8_gr's kernels, when no side
+  branch is open, after a join on the L2 read-ahead. `--exp hc_ada=0` runs hc8_gr's kernels. The router, the q8_1 rows
+  and the draft graphs stay outside it. Development A/Bs at 450 W: +3.17% decode (token-weighted) over `hc_ada=0` on
+  upstream 0.6, +6.8% decode_tps on 0.7.0's arithmetic (HC_READ_ADA_PLAN.md).
 - Route: without a peer, staged share or shared gate, `dec_moe_route` on 8.9 takes `dm_plan_ada_kernel` (block 0 plans, the
   others go straight to the q8_1 rows) and `dm_ring_ada_kernel` (one block publishes the header and x in 16-byte stores and
   rings; blocks for the warm-up's rows do not hold the doorbell back, so those rows may land after it, which changes no
@@ -272,13 +272,13 @@ the fallback so the trap is never launched.
   GEMM keeps the bits; the FP8 ones stage a BF16 tile (`fp8_a8_gemm_parity`, `hc_fp8_mix_parity`). moe_tile.cu's
   pipelined window experts keep expert_tile.cuh's kernels below 9.0; the GDN prompt kernel's waits spin on test_wait.
 - hc8_gr's down is a cluster with distributed shared memory: below 9.0 `hc8_down_flat` runs it a CTA a row group in the
-  cluster's order. 8f2bb38d took rs out of the down sums, so `k_hc_ada` (the old arithmetic) is opt-in (`--exp
-  hc_ada=1`) and Flash-Next's decode gives up its ~3 %.
+  cluster's order. 8f2bb38d took rs out of the down sums; `k_hc_ada` was opt-in until it followed (2026-12-07: a CTA a
+  (stream, warp) class of hc8_down's columns, 0 differing bytes, decode_tps +6.8 % over the two kernels).
 - `kVerifyMaxT` is now a batch window's rows (256; a sequence's 8 are `kVerifySegMaxT`): `k_mid_ada` spilled 3,128
   bytes a thread, 7x slower, its tests passing; it takes kVerifySegMaxT. Compare `cuobjdump --dump-resource-usage`.
 - CPU 144/144; GPU 210, 12 skip, 8 fails: the 3 known, `inkling2_checkpoint_round_trip` (VRAM), `hc_read_ada_parity`
-  (k_hc_ada), 3 where #1108 finds no one cuBLASLt algorithm valid at every width here (a chunk's bits depend on its
-  width). SASS of 61 files upstream's. Flash-Next: struct identical, conv / prose other texts (upstream's numerics).
+  (k_hc_ada, ported since), 3 where #1108 finds no cuBLASLt algorithm valid at every width (a chunk's bits depend on
+  its width). SASS of 61 files upstream's. Flash-Next: struct identical, conv / prose other texts (upstream's numerics).
 - Qwen4-35B-A3B NVFP4, 450 W, DDR5-4800, the monitor on the 4090, other apps open; int8 KV, `--ple-io ram`, 262,144
   context; engine_bench community, the second of two runs, tok/s; the share of the experts on the card:
 
