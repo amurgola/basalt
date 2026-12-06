@@ -190,6 +190,11 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
 cublasHandle_t g_prepared[16] = {};
 
+// The free memory a warm-up leaves the card's other users: a warm-up that would take more is skipped, because a driver
+// that pages allocations out to system memory to fit it (WDDM) stalls the prompt that touches them for far longer than
+// the kernel load the warm-up saves.
+constexpr size_t kWarmLeave = 4ull << 30;
+
 // A token's output must not depend on how many rows share its launch (#132).  cuBLAS picks the kernel, its tiles and
 // its K split from the whole problem shape, T included, so the same token row got different bits from a 37-row chunk
 // than from a 512-row one.  One algorithm is therefore chosen per weight shape (types, N, K, ldy) at the width a full
@@ -339,7 +344,7 @@ bool Gemm::prepare_handle(std::string& err) {
     std::vector<int64_t> warm_t = {4096};
     for (const int64_t t : {16384, 32768}) {
         const size_t need = (size_t) t * std::max(HD, E) * 4 + (size_t) t * std::max(K16, E) * 2 + (size_t) std::max(N16 * K16, HD * E) * 2 + (96u << 20);
-        if (free_b > need + (4ull << 30)) warm_t.push_back(t);   // leave the card's other users their room
+        if (free_b > need + kWarmLeave) warm_t.push_back(t);   // leave the card's other users their room
     }
     const int64_t kWarmMax = warm_t.back();
     const size_t wb = (size_t) std::max(N16 * K16, HD * E) * 2, xb = (size_t) kWarmMax * std::max(K16, E) * 2,
@@ -386,7 +391,10 @@ void Gemm::warm_ple_products(int64_t rows) {
         uint8_t* tmp = nullptr;
         const size_t wb = (size_t) std::max(HD, E) * E * 2, xb = (size_t) rows * E * 2, yb = (size_t) rows * std::max(HD, E) * 4,
                      wsb = 32u << 20;   // the prompt path's cuBLAS workspace (GEMM_WS)
-        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+        size_t free_b = 0, total_b = 0;
+        const bool room = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > wb + xb + yb + wsb + kWarmLeave;
+        if (room && cublasCreate(&h) == CUBLAS_STATUS_SUCCESS &&
+            cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
             cudaMalloc((void**) &tmp, wb + xb + yb + wsb) == cudaSuccess) {
             void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
             float* Y = (float*) (tmp + wb + xb);
