@@ -186,6 +186,8 @@ is refused. On a Blackwell + Ada pair:
 - Qwen3.6-35B-A3B: below 12.x a prompt chunk's experts run the decode window's tensor-core kernels, 512 rows at a time,
   instead of the FP4 grouped products (`qwen35_moe_parity_test` checks them here on random experts).
 - GLM-5.3-Flash builds for 8.9 and its kernel parity tests pass here; an Ada card may be its main card or its peer.
+- Qwen4-35B-A3B runs on an Ada card alone (the NVFP4 pack with DFlash 2 runs here): its prompt experts take MMQ as
+  Flash-Next's do, its FP8 and int8 prompt GEMMs and FP8 hyper-connection read their cp.async forms.
 - No pack of Gemma 4, ERNIE, Qwen3.6-35B-A3B or GLM-5.3-Flash has been run here.
 - Not run here: no second card was available, so every two-card mode has been checked only by the parity tests and
   with the 4090 alone running the `"120;89"` binary.

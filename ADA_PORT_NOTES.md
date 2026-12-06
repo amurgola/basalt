@@ -203,21 +203,15 @@ the fallback so the trap is never launched.
 - CPU 100/100, GPU the 3 known fails; output identical; SASS of 31 files as upstream's; A/B -0.5 % (one slow run).
 
 ## Upstream 0.5.6+32: parallel slots, Inkling's CPU experts and MX8 pack (merged 2026-11-23)
-- Inkling 2's two new prompt GEMMs (#575) were built for sm_120a alone: every Inkling prompt stopped at "no kernel
-  image". The Q8_0 projections take `gemm_ada_kernel` below 9.0 (the TMA kernel's tiles, fragments and int32 block
-  dots, loaded by cp.async; `q8_gemm_test` replays it bit for bit). The MX8 pack's MXFP8 experts (layers 20-23) run
-  each K=32 block as two f16 mma.sync on the exactly decoded E4M3 codes, the UE8M0 scales on the block's sum (not the
-  block-scaled mma's bits; `moe_mxfp8_test` holds). `fp4_cores()` answers per device: the new layer split (#527) may
-  pair a Blackwell and an Ada card.
-- CPU 104/104; GPU the 3 known fails and the new `ds41_vision_reserve_test` (Windows: WDDM lets an allocation past the
-  free VRAM succeed in system memory); Flash-Next output identical (fp16 and int8 KV); sm_120 SASS as upstream's. A/B,
-  2 rotated pairs, every run `ram-experts=59.5GB` and the same text: decode_tps 200.4 against 200.3, prefill a tie.
-- Below 9.0 a decode window reads no experts into L2 beside the attention (6d7dc337): the guessed experts' prefetch held
-  the SMs at the wrong L1/shared split and took the attention's bandwidth. Plain decoding +12 %, MX8 conv / prose +2.9 /
-  +4.7 %, same text (both packs alike). Drafts accepted 56 / 97 / 40 % (5090: 68 / 97.5 / 51): deeper drafts pay here.
-- Inkling 2 Mini, every expert on the card, 450 W, DDR5-4800. Gate: upstream's `inkling2-bf16-base.kld`, 100 chunks,
-  T=1, scored-row base PPL 7.0633. Speed: basalt-bench seed 1, two runs, tok/s; ms/tok: `--spec 1` after the 16K prompt.
-  Context: the largest `--max-context` keeping every expert on the card (CLI, card otherwise empty; +/-100 a start).
+- Inkling's two prompt GEMMs (#575) were sm_120a only: the Q8_0 projections take `gemm_ada_kernel` below 9.0 (the TMA
+  kernel's tiles loaded by cp.async, `q8_gemm_test` bitwise); the MX8 pack's MXFP8 experts run a K=32 block as two f16
+  mma.sync on the exact E4M3 codes, the UE8M0 scale on the block's sum. `fp4_cores()` answers per device (#527).
+- CPU 104/104; GPU the known fails plus `ds41_vision_reserve_test` (WDDM lets an allocation past the free VRAM succeed
+  in system memory); output identical; SASS upstream's; A/B 200.4 / 200.3. Below 9.0 a decode window reads no experts
+  into L2 beside the attention (6d7dc337: the prefetch held the wrong L1/shared split): plain decoding +12 %.
+- Inkling 2 Mini, every expert on the card, 450 W, DDR5-4800. Gate: `inkling2-bf16-base.kld`, 100 chunks, T=1, base
+  PPL 7.0633. basalt-bench seed 1, tok/s; ms/tok `--spec 1` after the 16K prompt; context: the largest keeping every
+  expert on the card. Drafts accepted 56 / 97 / 40 % (5090: 68 / 97.5 / 51).
 
   | Pack, KV | KLD     | top-1 % | PPL    | conv | struct | prose | 16K   | 64K   | ms/tok | context |
   |----------|--------:|--------:|-------:|-----:|-------:|------:|------:|------:|-------:|--------:|
@@ -226,8 +220,7 @@ the fallback so the trap is never launched.
   | DQ8 fp16 | 0.00298 |   97.70 | 7.0733 |  228 |    450 |   186 | 8,778 | 7,587 |   7.17 |  81,158 |
   | DQ8 int8 | 0.00346 |   97.47 | 7.0746 |  222 |    479 |   186 | 8,739 | 7,442 |   6.87 | 136,085 |
 
-- A 5090 (400 W, MX8): conv 347, struct 628, prose 296, 16K 15,820. int8 reads 288 against 512 MiB of cache a token at
-  16K and fits 1.68x the context. DQ8 reads prompts 2 % faster here (upstream: MX8 5 %; likely 8.9's MXFP8 on f16 mma).
+- A 5090 (400 W, MX8): conv 347, struct 628, prose 296, 16K 15,820. int8 KV fits 1.68x the context.
 
 ## Upstream 0.5.7+39, +79 and +148 (merged 2026-11-24 to 11-26)
 - +39: `gpu-mode` / `gpu-share` replace each model's multi-card logic; here every card may be sm_120 or sm_89 in every
@@ -247,53 +240,58 @@ the fallback so the trap is never launched.
   Flash-Next output identical; SASS as upstream's.
 
 ## Upstream 0.6.0+60: Gemma 4, ERNIE-5.5-Flash, Qwen3.8-35B-A3B, Inkling at 64 requests (merged 2026-11-29)
-- Conflicts: gu2.cuh (`launch_dependent_smem` takes the `pdl_kernel_ok` fallback), dense_ops.cu (the gating at 48 or 32
-  value heads: the flat form below 9.0 is a template too, `dense_ops_parity` runs both), Inkling's attn / glue / prompt /
-  session (#818's `guess_pf` beside `side_reads`; #808 removed moe_finish_kernel). 103 of 106 fork files keep their diff.
-- #808 runs Inkling's NVFP4 / MXFP8 experts on tile kernels (experts.cu, sm_120a only, guarded from 9.0): every MX8
-  window trapped on 8.9. They now build for 8.9 (E2M1 by a byte_perm table, the same bits), but their f16 MMAs with fp32
-  sums take 29 % more GPU time here than the grouped kernels' int8 dot products (q8_1 rows, dp4a): below 9.0
-  (`tile_experts`) the session takes native_expert_grouped again, with a finish a block a row (`experts_finish_par`,
-  bitwise upstream's finish_rows_kernel, which walks a window in 9 blocks). The grouped stream grids at 2304 x 1152
-  (bulk copies) go to the per-tile kernels.
-- Gemma 4: a pack with NVFP4 experts is refused below 12.x (its prompts read them with fp4::run); `--experts-mxfp8` for
-  every layer runs. Gemma 4 and ERNIE parity tests pass; no Gemma 4, ERNIE or Qwen3.8-35B-A3B pack has been run here.
-- CPU 125/125, GPU 178 with the 5 known fails plus upstream's `inkling2_checkpoint_round_trip` (#808 saves fewer
-  cells than `running_bytes()` counts) and `adapter_builtin_test` (#820's qwen35moe); SASS of 77 files as upstream's;
-  Flash-Next output identical (`--expert-cache 5500`); decode_tps 182.1 against 182.3 (both 12 % below 11-26 at the
-  same clocks: the monitor on the 4090, its desktop taking VRAM and GPU time).
-- Inkling MX8 after the merge alone: conv +1.3 %, prose -2.5 %, the no-thinking struct text -4.9 %, gate 0.00295 /
-  97.60 % (0.00286 / 97.79 % before). Causes: upstream's chain projections (native_q8p_chain_kernel) cost a window of
-  2-4 rows 2-6 % more here; the grouped experts' input went through the fast-math native_quantize_q8_1. Below 9.0 the
-  planes take the old q8p_w1 / q8p_mma again (`*_ada`; `INK_Q8P_CHAIN=1` the chain) and that input quantize_q8_1_rows
-  (IEEE): the gate's rows are the old fork's bit for bit, a window of 2 / 3 / 4 rows +0.1 / +0.6 / +0.9 % against the
-  old fork (the integration alone +2.0 / +2.4 / +6.3 %), conv, prose and struct level (one session, interleaved). The
-  struct text swings about 2 % run to run on every build (the lookup skip rule's fixed 0.90 rate: 15 or 70 lookups).
-- Several requests at once (int8 KV, 4 slots of 2,048, `--vram-reserve-mib 256`: at the default the integration refuses
-  four slots though two leave 2.3 GB free): against the chain +0.8 / +2.7 / +2.6 % at 1 / 2 / 4. Windows hold 3 to 5
-  rows a request, so the old fork's int8-MMA grouped experts (from 160 entries) ran 20 of 22,396 calls at four: no loss.
+- Conflicts: gu2.cuh (`launch_dependent_smem` takes the `pdl_kernel_ok` fallback), dense_ops.cu (the gating's flat
+  form below 9.0 is a template too, `dense_ops_parity` runs both), Inkling's attn / glue / prompt / session.
+- #808's Inkling NVFP4 / MXFP8 tile experts (sm_120a only) build for 8.9 (E2M1 by byte_perm, the same bits) but take
+  29 % more GPU time here than the grouped kernels' dp4a: below 9.0 (`tile_experts`) the session takes
+  native_expert_grouped, its finish `experts_finish_par` (bitwise finish_rows_kernel).
+- Gemma 4: NVFP4 experts are refused below 12.x (fp4::run); `--experts-mxfp8` runs. Its and ERNIE's parity tests pass.
+- CPU 125/125, GPU 178 with the known fails plus `inkling2_checkpoint_round_trip` and `adapter_builtin_test`; SASS of
+  77 files upstream's; Flash-Next output identical; decode_tps 182.1 / 182.3 (12 % below 11-26: the monitor on the card).
+- Inkling MX8: upstream's chain projections cost a window of 2-4 rows 2-6 % more here and the grouped experts' input
+  went through the fast-math quantize. Below 9.0 the planes take q8p_w1 / q8p_mma again (`*_ada`; `INK_Q8P_CHAIN=1` the
+  chain) and quantize_q8_1_rows (IEEE): the gate's rows are the old fork's, 2 / 3 / 4 rows +0.1 / +0.6 / +0.9 %. The
+  struct text swings about 2 % run to run (the lookup skip rule's fixed 0.90 rate). Four requests: +0.8 to +2.7 %.
 
 ## Upstream 0.6.2+312: Qwen3.6-35B-A3B, GLM-5.3-Flash, the 27B's tree verify (merged 2026-12-04)
-- Conflicts in 16 files kept the fork's 8.9 handling; #972's `finish_row_kernel` replaces the fork's finish a block a row
-  (`experts_finish_par` launches it). NVTX (on where nvtx3 is found) needs `NOMINMAX` on Windows for std::min / max.
-- Qwen3.6-35B-A3B: its decode-window experts (moe_tile.cu) were built for sm_120a alone; they build for 8.9 (E2M1 by
-  table), and below 12.0 a prompt chunk runs them too, 512 rows at a time, where 12.x takes the FP4 grouped products
-  (`fp4_moe_cores`; the chunk scratch still holds their unused ~160 MiB). `qwen35_moe_parity_test` without a pack below
-  12.0, random experts: against double 3.6e-4, MMQ 1.2e-2 apart, a token's rows bitwise at half the batch.
-- The 27B's UBTree verify (#1195) runs dense windows of up to 32 rows through the cluster `rec_tree32_kernel`; below 9.0
-  `rec_split_tree32_kernel` (dynamic shared memory opted in per device) runs them: `dec_gdn_parity`'s 32-row tree within
-  7.3e-7 of the CPU. GLM-5.3-Flash checks no compute capability; its tests take 8.9 too, its kernel parity tests pass.
-  Given `GLM5NEXT_TINY_PACK` (`tools/convert/glm5next_tiny_pack.py`; their POSIX shell call skips here) the model tests
-  pass but `glm5next_pack` (writes to /tmp) and two `glm5next_forward` checks, the same each run (12 tokens in one window
-  vs one at a time 2.4e-2 RMS over a 1.9e-2 bound; the Q8_0 twin picks another token), not compared on Blackwell.
-- CPU 143/143; GPU 203, 12 skip, the 5 known fails plus `window_gemm_parity` (#1195's vec8 BF16 `norm_pack` sums in
-  another order than `rms_norm_rows`, on any card); `dense_kv_k8v5_parity` passed host pointers (fixed). SASS of 53 files
-  as upstream's; Flash-Next output identical (fp16 and int8 KV); Inkling's greedy text, gate rows (0.00286 / 97.79 %) and
-  batch check as before. A served Inkling pack now makes 64 slots unless `--max-running` caps them: at fp16 KV they do
-  not fit beside its experts on 24 GB, so the gate takes `-- --max-running 1`. No 35B-A3B, GLM or 27B pack was run.
-- A/B (450 W, DDR5-4800, monitor on the 4090): Flash-Next decode_tps 174.4 vs 172.5 (-1.1 %; struct's same text -0.7 %
-  inside a 4 % pair spread, conv another text); the merge keeps 0.2 GiB fewer experts on the card (18.5 vs 18.7 GiB, a
-  second cache shrink at start, not traced). Inkling seed 1: conv +1.7, prose -0.9, struct +3.4 % (one old run).
+- 16 conflicts kept the fork's 8.9 handling; #972's `finish_row_kernel` replaces the fork's finish a block a row. NVTX
+  needs `NOMINMAX` on Windows.
+- Qwen3.6-35B-A3B's decode-window experts (moe_tile.cu, sm_120a only) build for 8.9 (E2M1 by table); below 12.0 a
+  prompt chunk runs them too, 512 rows at a time (12.x: the FP4 grouped products, `fp4_moe_cores`).
+  `qwen35_moe_parity_test`: 3.6e-4 from double, a token's rows bitwise at half the batch.
+- The 27B's UBTree verify (#1195): below 9.0 `rec_split_tree32_kernel` runs the cluster `rec_tree32_kernel`'s 32-row
+  windows (`dec_gdn_parity` within 7.3e-7 of the CPU). GLM-5.3-Flash checks no compute capability; with a tiny pack two
+  `glm5next_forward` checks fail (12 tokens in one window vs one at a time 2.4e-2 RMS over a 1.9e-2 bound).
+- CPU 143/143; GPU 203, 12 skip, the known fails plus `window_gemm_parity` (#1195's `norm_pack` sum order, any card);
+  SASS of 53 files upstream's; Flash-Next output identical; Inkling as before. A/B: Flash-Next decode_tps 174.4 vs
+  172.5 (inside a 4 % pair spread), 0.2 GiB fewer experts on the card (not traced).
+
+## Upstream 0.7.0+75: Qwen4-35B-A3B, continuous batching on the shared engine (merged 2026-12-06)
+- Three new libraries were sm_120a only (fp8_tma's W8A8 GEMM, the 35B-A3B's FP8 hc mix, prefill_i8): below 9.0 they
+  load their TMA tiles by cp.async (`tma_device()`, per device), E4M3 MMAs as two f16 MMAs on the exact codes. The int8
+  GEMM keeps the bits; the FP8 ones stage a BF16 tile (`fp8_a8_gemm_parity`, `hc_fp8_mix_parity`). moe_tile.cu's
+  pipelined window experts keep expert_tile.cuh's kernels below 9.0; the GDN prompt kernel's waits spin on test_wait.
+- hc8_gr's down is a cluster with distributed shared memory: below 9.0 `hc8_down_flat` runs it a CTA a row group in the
+  cluster's order. 8f2bb38d took rs out of the down sums, so `k_hc_ada` (the old arithmetic) is opt-in (`--exp
+  hc_ada=1`) and Flash-Next's decode gives up its ~3 %.
+- `kVerifyMaxT` is now a batch window's rows (256; a sequence's 8 are `kVerifySegMaxT`): `k_mid_ada` spilled 3,128
+  bytes a thread, 7x slower, its tests passing; it takes kVerifySegMaxT. Compare `cuobjdump --dump-resource-usage`.
+- CPU 144/144; GPU 210, 12 skip, 8 fails: the 3 known, `inkling2_checkpoint_round_trip` (VRAM), `hc_read_ada_parity`
+  (k_hc_ada), 3 where #1108 finds no one cuBLASLt algorithm valid at every width here (a chunk's bits depend on its
+  width). SASS of 61 files upstream's. Flash-Next: struct identical, conv / prose other texts (upstream's numerics).
+- Qwen4-35B-A3B NVFP4, 450 W, DDR5-4800, the monitor on the 4090, other apps open; int8 KV, `--ple-io ram`, 262,144
+  context; engine_bench community, the second of two runs, tok/s; the share of the experts on the card:
+
+  | Setup                       | conv | struct | prose |    16K |    64K |
+  |-----------------------------|-----:|-------:|------:|-------:|-------:|
+  | DFlash 2, 64 slots (78 %)   |  189 |    447 |   168 |  8,379 |  9,727 |
+  | DFlash 2, 1 slot (96 %)     |  209 |    463 |   198 | 11,780 | 11,720 |
+  | Drafter off, 1 slot (100 %) |  153 |    157 |   158 | 13,281 | 15,066 |
+
+- Drafts accepted 66 / 95 / 60 %. Against the 5090 (400 W): decoding 0.43-0.54x, prompts 0.36-0.41x (MMQ experts).
+  Greedy text the same with drafting on and off at one placement. 64K reads beat 16K (~0.2 s a read; not traced).
+- A served model makes up to 64 slots unless `max-running` caps them: here they take 3.9 GiB of the experts' room,
+  so a single user is faster with `max-running` 1 (the table's first two rows).
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
