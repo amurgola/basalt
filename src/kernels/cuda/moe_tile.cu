@@ -7,6 +7,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/tma_device.hpp"
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tma.cuh"
 
@@ -106,6 +107,47 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
                plan_of(p), layout_of(e), xh, h);
 }
 
+// Below compute capability 9.0 (no mbarrier try_wait, no async-proxy fence): expert_tile.cuh's own kernels on the rows
+// kernel's f16 rows, the same bits as the pipelined ones. Few pairs take 8-entry tiles of 64 rows over three stages,
+// more 16-entry tiles over six; the down keeps the small shape, its finish in combine.
+struct NoFinish {
+    int* tickets = nullptr;
+    __device__ int seg(int) const { return 0; }
+    __device__ int target(int) const { return 0; }
+    __device__ void finish(int, int, int, int) const {}
+};
+constexpr int kAdaDeepPairs = 128;
+template<int K> using AdaSmall = xt::Cfg<xt::kNvfp4, K, 8, 64, 3>;
+template<int K> using AdaDeep = xt::Cfg<xt::kNvfp4, K, 16, 64, 6>;
+
+template<class C, class Kern>
+void prepare_ada(Kern* kern) {
+    static thread_local int set_dev = -1;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (set_dev != dev) {
+        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        set_dev = dev;
+    }
+}
+
+template<class C>
+void gate_up_ada(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
+    auto* kern = xt::gate_up_kernel<xt::kNvfp4, kHidden, C>;
+    prepare_ada<C>(kern);
+    const int tiles = xt::max_tiles(p.pairs, e.n_expert, C::TT);
+    launch_pdl(kern, dim3((unsigned) (tiles * (2 * kFf / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+}
+
+template<class C>
+void down_ada(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    auto* kern = xt::down_kernel<xt::kNvfp4, kFf, C, NoFinish>;
+    prepare_ada<C>(kern);
+    const int tiles = xt::max_tiles(p.pairs, e.n_expert, C::TT);
+    launch_pdl(kern, dim3((unsigned) (tiles * (kHidden / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y,
+               NoFinish{}, false);
+}
+
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
     if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
         basalt::log::error("basalt", "%s: hidden %d, width %d, %d experts, %d pairs (built for %d x %d, %d experts)", what, e.hidden,
@@ -120,7 +162,12 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
-    if (p.pairs < kWideGateUp) {
+    if (!tma_device()) {
+        const int words = rows * kHidden / 2;
+        launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+        if (p.pairs < kAdaDeepPairs) gate_up_ada<AdaSmall<kHidden>>(e, p, xh, h, s);
+        else gate_up_ada<AdaDeep<kHidden>>(e, p, xh, h, s);
+    } else if (p.pairs < kWideGateUp) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
         const int words = rows * kHidden / 2;
@@ -144,7 +191,8 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
-    if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
+    if (!tma_device()) down_ada<AdaSmall<kFf>>(e, p, h, y, (cudaStream_t) stream);
+    else if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
     else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
     check("moe down_tile");
 }
