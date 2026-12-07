@@ -17,6 +17,7 @@ int QfnEngine::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f
 // --diag-fixed-experts: a window's residency on `dev` says no expert is in VRAM (the CPU pool computes every row)
 bool QfnEngine::fixed_experts(basalt::core::VerifyHits& h, int dev) {
     if (!o.diag_fixed_experts) return true;
+    h.fixed = true;
     const size_t le = (size_t) (g.n_layers * g.n_expert);
     if (fixed_res.empty()) fixed_res.assign(le, -1);
     h.h_res = fixed_res.data();
@@ -87,7 +88,7 @@ int QfnEngine::init_verify() {
             split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
             split_drive.cache_base[st] = drive.d.cache_base;
             split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
-            split_drive.pcie_num[st] = pcie_num_of(o.pcie_frac);
+            split_drive.pcie_num[st] = o.diag_fixed_experts ? 0 : pcie_num_of(o.pcie_frac);
         }
         for (int st = 1; st < n_stages; ++st) {
             bool ok_s = false;
@@ -107,7 +108,7 @@ int QfnEngine::init_verify() {
                 ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), err);
                 split_drive.cache_base[st] = gs.cache.device_slot(0);
                 split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
-                split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
+                split_drive.pcie_num[st] = o.diag_fixed_experts ? 0 : pcie_num_of(gs.pcie_frac);
             }
             if (!ok_s) {
                 basalt::log::error("basalt serve", "layer split, stage %d: %s", st + 1, err.c_str());
