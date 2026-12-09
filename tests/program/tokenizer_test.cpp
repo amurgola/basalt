@@ -247,22 +247,22 @@ void synthetic_sentencepiece() {
     t.set_sentencepiece(true);
     CHECK(t.load(vocab, merges, types, err));
     std::vector<int32_t> ids;
-    CHECK(t.encode("ab a", false, {}, ids, err));
+    CHECK(t.encode("ab a", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{259, 260}));
-    CHECK(t.encode("\xE2\x96\x81" "a", false, {}, ids, err));   // U+2581 a: the same as " a"
+    CHECK(t.encode("\xE2\x96\x81" "a", false, {}, {}, ids, err));   // U+2581 a: the same as " a"
     CHECK((ids == std::vector<int32_t>{260}));
-    CHECK(t.encode("x\xC3\xA9", false, {}, ids, err));            // x and e-acute are bytes
+    CHECK(t.encode("x\xC3\xA9", false, {}, {}, ids, err));            // x and e-acute are bytes
     CHECK((ids == std::vector<int32_t>{'x', 0xC3, 0xA9}));
     CHECK(t.token_bytes(0xC3) == "\xC3" && t.token_bytes(260) == " a");
-    CHECK(t.encode("a<ctl>", true, {}, ids, err));
+    CHECK(t.encode("a<ctl>", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{256, 261}));
-    CHECK(t.encode("\xE2\x96\x81\xE2\x96\x81<ctl>", true, {{6, 11}}, ids, err));   // a plain span after two U+2581
+    CHECK(t.encode("\xE2\x96\x81\xE2\x96\x81<ctl>", true, {{6, 11}}, {}, ids, err));   // a plain span after two U+2581
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
-    CHECK(t.encode("\xE2\x96\x81<ctl>", true, {{0, 3}}, ids, err));
+    CHECK(t.encode("\xE2\x96\x81<ctl>", true, {{0, 3}}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{258, 261}));
     std::string longw;
     for (int i = 0; i < 100; ++i) longw += "ab ";
-    CHECK(t.encode(longw, false, {}, ids, err));                     // the heap path
+    CHECK(t.encode(longw, false, {}, {}, ids, err));                     // the heap path
     CHECK(ids.size() == 200 && ids[0] == 259 && ids[1] == 258 && ids[2] == 259 && ids.back() == 258);
 }
 

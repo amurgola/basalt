@@ -277,11 +277,34 @@ __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+// 8.6 has no E4M3 tensor cores: the codes as FP16 (exact, cuda_fp8.h's conversion) and the k32 product as two k16 FP16
+// products, as fp8_tma/common.cuh's mma_fp8_e4m3 does below 10.0. A lane's four codes of a k32 register fill its two k16
+// slot pairs of the same row (A) or column (B), the same slots in A and B, so each product sums matching pairs.
+__device__ __forceinline__ uint32_t uq_f16x2(uint32_t pair) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pair & 0xFFFFu), __NV_E4M3);
+    return static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
+}
+__device__ __forceinline__ void uq_mma_f16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                           uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    uq_mma_f16(d, uq_f16x2(a[0]), uq_f16x2(a[1]), uq_f16x2(a[0] >> 16), uq_f16x2(a[1] >> 16), uq_f16x2(b0),
+               uq_f16x2(b0 >> 16));
+    uq_mma_f16(d, uq_f16x2(a[2]), uq_f16x2(a[3]), uq_f16x2(a[2] >> 16), uq_f16x2(a[3] >> 16), uq_f16x2(b1),
+               uq_f16x2(b1 >> 16));
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
 template <bool F8>
