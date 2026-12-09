@@ -18,6 +18,7 @@
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include "basalt/kernels/silu.cuh"
+#include "basalt/kernels/tma_device.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -40,6 +41,7 @@
 #endif
 
 namespace basalt::prefill::fp4_dense {
+using basalt::kernels::tma_device;
 namespace {
 
 constexpr int kBT = 256;                  // tokens per block
@@ -939,24 +941,6 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
 }
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
-
-// the current device has TMA and the FP4 tensor cores (compute capability 9.0 and up: the build's 12.0), per device
-bool tma_device() {
-    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return true; }
-    signed char k = known[dev].load(std::memory_order_acquire);
-    if (k == 0) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return true;
-        }
-        k = major >= 9 ? 2 : 1;
-        known[dev].store(k, std::memory_order_release);
-    }
-    return k == 2;
-}
 
 template <bool SWIGLU, bool ADD, bool BF>
 void launch_ada(const Params& q, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens,

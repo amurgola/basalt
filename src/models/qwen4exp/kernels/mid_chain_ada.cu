@@ -45,6 +45,7 @@ struct AdaArgs {
     unsigned long long* word;        // the abort word
     int pair_only;
     int z_dtc;                       // z through dense_tc's blocks after qkv
+    int out;                         // the output projection; 0: the chain ends with yq (dense_tc after it)
 };
 
 struct BarGroup {   // the barrier of a 128-thread group (ids 1..4; __syncthreads is 0)
@@ -264,8 +265,8 @@ __global__ void __launch_bounds__(kAdaThreads, 1) k_mid_ada(const __grid_constan
     } else {
         const int nab = (2 * a.h_v + 1) / 2;
         for (int k = (gt >> 6) * G + b; k < nab; k += 2 * G)
-            gu::ab_rows_unrolled<kVerifyMaxT, kAbNJ>(k, gt & 63, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a, a.gate, a.beta,
-                                                     a.n_embd, a.h_v, T);
+            gu::ab_rows_unrolled<kVerifySegMaxT, kAbNJ>(k, gt & 63, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a, a.gate,
+                                                        a.beta, a.n_embd, a.h_v, T);
     }
     if (p.z_dtc == 0) {
         // dealt from the last warp down: the second pass falls on the fourth group (alpha/beta ends early) and the third
@@ -304,7 +305,7 @@ __global__ void __launch_bounds__(kAdaThreads, 1) k_mid_ada(const __grid_constan
     }
     grid_sync(p.bar, p.word, __LINE__);
     // ======== the output projection
-    if (grp < kAdaDtc)
+    if (p.out && grp < kAdaDtc)
         dense_tc_block<TO, 3, 1, 1>(grp * G + b, G * kAdaDtc, gsm, p.wo, static_cast<const uint8_t*>(a.yq), p.bo, ZV,
                                     a.n_embd, T, gt, gsync);
 #elif defined(__CUDA_ARCH__)
@@ -394,9 +395,10 @@ bool mid_ada_supported(const MidChainArgs& a) {
         return (uintptr_t) p + n <= (uintptr_t) q || (uintptr_t) q + m <= (uintptr_t) p;
     };
     // dense_tc's own choice for these shapes is the <3, 1, 1> persistent block: the output projection's 160 tiles
-    // are not fewer than the SMs
+    // are not fewer than the SMs.  The state stays the commit's (no in-place window); the gate is the sigmoid.
     return d.ok && ada_pick(a.type_q, a.type_z, a.type_o) != nullptr && a.stamps == nullptr && a.T >= 1 &&
-           a.T <= kMidChainMaxT && a.T <= kVerifyMaxT && a.ctas >= 0 && a.ctas <= d.ctas && d.ctas <= 160 &&
+           !a.in_place && r.gate_act == GdnGate::Sigmoid &&
+           a.T <= kMidChainMaxT && a.T <= kVerifySegMaxT && a.ctas >= 0 && a.ctas <= d.ctas && d.ctas <= 160 &&
            al(a.wq, 4) && al(a.wz, 4) && al(a.wo, 4) && al(a.xq, 4) && al(a.bo, 4) && al(r.x, 16) && al(r.qkv, 4) &&
            al(r.z, 4) && al(r.h, 4) && al(r.gate, 4) && al(r.beta, 4) && al(r.y, 4) && al(r.yq, 4) && al(r.state, 4) &&
            al(r.conv_w, 4) && al(r.w_alpha, 16) && al(r.w_beta, 16) && al(r.dt, 4) && al(r.ssm_a, 4) && al(r.gamma, 4) &&
@@ -426,6 +428,7 @@ void mid_ada(const MidChainArgs& a, void* stream) {
     p.word = wait_abort_device_word();
     p.pair_only = a.pair_only ? 1 : 0;
     p.z_dtc = g_ada_z_dtc ? 1 : 0;
+    p.out = a.out ? 1 : 0;
     // the first launch of a graph clears the barrier (a launch that gave up a wait leaves it mid-count)
     if (a.ord == 0) cudaMemsetAsync(d.bar, 0, 8, (cudaStream_t) stream);
     const int g = a.ctas > 0 ? a.ctas : d.ctas;

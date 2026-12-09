@@ -1,3 +1,4 @@
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
@@ -27,6 +28,16 @@
 #include <vector>
 
 namespace basalt::core {
+
+bool Verifier::tile_layer(int64_t l) const {
+    if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
+    const auto& f = lay.fmt[(size_t) l];
+    const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+    return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
+           L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+}
 using namespace verify_detail;
 
 // How many of a layer's m missed experts go over the bus (the rest to the pool) so that both finish together, for each m: the pool
@@ -77,13 +88,16 @@ bool Verifier::dm_init(std::string& err) {
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
+    // the peer card's kernel holds kVerifyDmMaxT rows; CUDA0's own planners kDmCap entries
+    const bool peers = peer_ != nullptr || !xpeers_.empty();
+    const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
-    else if ((int64_t) std::min(max_t_, kVerifyDmMaxT) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
+    else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
-        if (!dec_moe_layer_ok(f, peer_ != nullptr || !xpeers_.empty())) why = "an expert format the kernels do not cover";
+        if (!dec_moe_layer_ok(f, peers)) why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
         basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
@@ -95,7 +109,8 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
-    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = std::min(max_t_, (int) kVerifyDmMaxT), K = ss_->k;
+    dm_rows_ = std::min(max_t_, rows);
+    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
@@ -240,7 +255,7 @@ bool Verifier::dm_init(std::string& err) {
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
         w->bytes = lay.fmt[0].bytes;
         w->down_off = lay.fmt[0].down_off;
-        w->logits.assign((size_t) kVerifyDmMaxT * g.n_expert, 0.0f);
+        w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }
     // The staged share: on one card, a batch window's layer with enough CPU misses sends some of them to CUDA0, copied
@@ -248,7 +263,8 @@ bool Verifier::dm_init(std::string& err) {
     // is never staged; the addresses are read again before a batch window when the source's places moved (a swap).
     // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
     // memory at once.
-    bool stage = !float_rows && d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
+    // (none under --diag-fixed-experts: a batch window's missed experts then run on the CPU as the solo window's do)
+    bool stage = !hits_.fixed && !float_rows && d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
                  warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0;
     for (int64_t l = 1; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
     const int64_t blob = (int64_t) lay.fmt[0].bytes, stride = dec_moe_stage_stride(blob);
@@ -264,7 +280,8 @@ bool Verifier::dm_init(std::string& err) {
         for (int m = 1; m <= 12; ++m) ks += (m > 1 ? " " : "") + std::to_string(kt[(size_t) m]);
         basalt::log::info("basalt verify", "staged share: blob %lld bytes, %d staging slots, staged of 1..12 misses: %s%s",
                           (long long) blob, stage_slots, ks.c_str(),
-                          exp_flag("stage_frac", -1.0) >= 0.0 || exp_flag("stage_min", 0.0) > 0.0 ? " (--exp stage_frac / stage_min)" : "");
+                          exp_flag("stage_frac", -1.0) >= 0.0 || exp_flag("stage_min", 0.0) > 0.0
+                              ? " (--exp stage_frac / stage_min)" : "");
         int st_least = 0, st_greatest = 0;   // the copy's blocks go first as the FFN read's leave the SMs
         bool sok = cudaMalloc((void**) &d->stage_src, (size_t) LE * 8) == cudaSuccess &&
                    cudaMemset(d->stage_src, 0, (size_t) LE * 8) == cudaSuccess &&

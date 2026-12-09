@@ -56,9 +56,6 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 /// Up to kHc8MaxT tokens in one call: tiles of 8 tokens side by side.
 constexpr int kHc8MaxT = 64;
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream);
-/// The same read without thread-block clusters, in three kernels (norm, down + inject, up) a tile of 8 tokens at a
-/// time: what hc8_gr_read_multi runs on a card below compute capability 9.0.
-bool hc8_gr_read_unclustered(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream);
 /// The multi read's variants, all computing every output with the plain read's operations in its order, so bitwise
 /// the plain read's and the single-token read's: plain (the norm one block per token, the down projection on 41 blocks), split (the norm
 /// one block per token and stream, then the plain down projection) and staged (split's norm, and the down
