@@ -406,14 +406,14 @@ CUDA 13.5:
 - No card of 8.9 or 8.6 was run with this build: the RTX 3090 was not available that day. Everything below is the RTX
   5090 (the Blackwell half of the same binary).
 - GPU tests on the RTX 5090: 258 of 262 pass. `dense_ops_parity` fails at its old baseline as before, and
-  `dec_moe_parity_nvfp4`, `_a3b` and `_a3b_kq` stop at the TMA kind this binary has never run (`dec_moe_vram: formats
-  40 / 40`, open since 0.5.7; the engine selects the grouped kernels, `vram` -1).
-- Muse Glimmer 1.5 30B (NVFP4 pack, 32,768 context, fp16 KV): 20.9 GiB on the card, decode 320 to 510 tok/s with its
+  `dec_moe_parity_nvfp4`, `_a3b` and `_a3b_kq` stop at the TMA kind this binary has never run (the `dec_moe_vram`
+  error above, open since 0.5.7; the engine selects the grouped kernels, `vram` -1).
+- Muse Glimmer 1.5 30B (NVFP4 pack, 32,768 context, 16-bit cache): 20.9 GiB on the card, decode 320 to 510 tok/s with its
   drafter, a tool call well formed; `POST /v1/sleep` took the card from 21.0 to 2.7 GiB and the next request woke it in
   0.9 s.
-- Qwen3.8-27B (NVFP4 pack, 32,768 context, INT8 KV): decode 225 to 310 tok/s, a tool call; sleep took the card from
+- Qwen3.8-27B (NVFP4 pack, 32,768 context, 8-bit cache): decode 225 to 310 tok/s, a tool call; sleep took the card from
   21.9 to 2.7 GiB in 2.4 s and the wake 0.7 s.
-- Qwen4-35B-A3B (NVFP4 pack with DFlash 2, `--vision dynamic`): decode 620 to 870 tok/s, a tool call, a picture's
+- The 35B A3B pack (NVFP4 with DFlash 2, `--vision dynamic`): decode 620 to 870 tok/s, a tool call, a picture's
   shapes and colours named, sleep and wake.
 - Ergo's test pack: every layer's dump is the bits of the 0.5.7 build on the same card.
 - Open, and older than this merge: `--exact-tail N` with N past one window (16 tokens) loses the rows of every window
