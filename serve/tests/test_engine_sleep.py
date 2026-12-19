@@ -5,9 +5,10 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from serve.engine import process
+from serve.engine import suspend
 from serve.engine.errors import EngineDied, WakeBlocked
 from serve.engine.process import ProcessEngine
+from serve.util import vram
 
 
 class CommandEngine(ProcessEngine):
@@ -28,7 +29,7 @@ class CommandEngine(ProcessEngine):
 
 
 def no_driver():
-    return mock.patch.object(process.suspend, "available", return_value=False)
+    return mock.patch.object(suspend, "available", return_value=False)
 
 
 class EngineSleep(unittest.TestCase):
@@ -36,15 +37,15 @@ class EngineSleep(unittest.TestCase):
         with no_driver():
             self.assertFalse(CommandEngine().can_sleep())
             self.assertTrue(CommandEngine({"sleep": "engine"}).can_sleep())
-        with mock.patch.object(process.suspend, "available", return_value=True):
+        with mock.patch.object(suspend, "available", return_value=True):
             self.assertTrue(CommandEngine().can_sleep())
 
     def test_sleep_asks_for_ram_first_and_keeps_what_each_card_gave_back(self):
         e = CommandEngine({"sleep": "engine"})
         free = iter([4000, 100, 29000, 100])             # GPU 0 and GPU 1, before and after
-        with no_driver(), mock.patch.object(process.vram, "gpu_count", return_value=2), \
-                mock.patch.object(process.vram, "free_mib", side_effect=lambda g: next(free)), \
-                mock.patch.object(process.suspend, "suspend") as driver:
+        with no_driver(), mock.patch.object(vram, "gpu_count", return_value=2), \
+                mock.patch.object(vram, "free_mib", side_effect=lambda g: next(free)), \
+                mock.patch.object(suspend, "suspend") as driver:
             e.sleep(ram_check=lambda: None)
         self.assertEqual(e.sent, ["SLEEP"])
         self.assertTrue(e.asleep)
@@ -61,7 +62,7 @@ class EngineSleep(unittest.TestCase):
         e = CommandEngine({"sleep": "engine"})
         e.asleep, e.parked = True, {0: 25000}
         seen = []
-        with no_driver(), mock.patch.object(process.suspend, "resume") as driver:
+        with no_driver(), mock.patch.object(suspend, "resume") as driver:
             e.wake(vram_check=lambda parked: seen.append(parked))
         self.assertEqual((e.sent, e.asleep, seen), (["WAKE"], False, [{0: 25000}]))
         driver.assert_not_called()

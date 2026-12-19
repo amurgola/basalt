@@ -203,13 +203,22 @@ public:
         return {};
     }
 
-    // a draw of one row again, with the tokens the mask bans
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    // a draw of one row again: under the grammar's packed mask (a zero bit bans the token), and with `bias` in place of
+    // the session's own where one is given
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         std::string err;
         if (row < 0 || row >= last_rows_) return {model::Status::Error, "ergo: the row is not in the last window"};
-        if (!device_bias(d_mask_, bias, err)) return {model::Status::Error, "ergo: " + err};
+        if (allow_mask) {
+            const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+            bool ok = true;
+            if (d_allow_ == nullptr) d_allow_ = (uint32_t*) take(bytes, ok);
+            if (!ok || cudaMemcpyAsync(d_allow_, allow_mask, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                return {model::Status::Error, "ergo: the grammar mask upload failed"};
+        }
+        if (bias && !device_bias(d_mask_, bias, err)) return {model::Status::Error, "ergo: " + err};
         bk::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias ? d_mask_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_allow_ : nullptr;
         sp.counter += (uint64_t) row;
         int32_t* again = pick_ + kPickSlots - 1;
         bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
@@ -259,7 +268,8 @@ public:
         return {};
     }
 
-    int64_t kv_bytes() const override { return (int64_t) ergo::kv_bytes(g_, m_.context()); }
+    // every attention layer's cells, all on the main card
+    std::vector<CardKv> kv_by_card() const override { return {{m_.device(), ergo::kv_bytes(g_, m_.context())}}; }
 
     std::string info_words() const override {
         return "chunk_rows=" + std::to_string(rows_) + (store_ ? " ram_experts=" + std::to_string(store_->ram_places()) : std::string());
@@ -854,6 +864,7 @@ private:
     bool window_ = false;                        // the rows running are a decode window's, not a prompt chunk's
 
     float *d_bias_ = nullptr, *d_mask_ = nullptr;
+    uint32_t* d_allow_ = nullptr;   // a redraw's packed grammar mask
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     bool bias_on_ = false;

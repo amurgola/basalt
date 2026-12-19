@@ -9,19 +9,11 @@
 #error "BASALT_CUDA_ARCHS is defined by CMake from CMAKE_CUDA_ARCHITECTURES"
 #endif
 
-#include "basalt/core/cuda_cc.hpp"
-
 namespace basalt {
-
-/// Whether the engine has kernels for compute capability major.minor in some build: this build's Blackwell one (12.0 or
-/// 12.1), 8.9 (Ada) and 8.6 (Ampere). Whether this build holds them is build_has_arch's question.
-inline bool arch_supported(int major, int minor) {
-    return core::cuda_cc_is_ours(major, minor) || (major == 8 && (minor == 9 || minor == 6));
-}
 
 /// Whether the comma-separated architecture list `list` ("120,89"; a suffix such as "a" or "-real" after the number is
 /// ignored) holds compute capability major.minor: 120 is 12.0, 89 is 8.9.
-inline bool arch_list_has(const char* list, int major, int minor) {
+inline constexpr bool arch_list_has(const char* list, int major, int minor) {
     const int want = major * 10 + minor;
     for (const char* s = list; *s;) {
         int v = 0;
@@ -41,6 +33,6 @@ inline bool arch_list_has(const char* list, int major, int minor) {
 inline const char* build_archs() { return BASALT_CUDA_ARCHS; }
 
 /// Whether this build holds device code for compute capability major.minor.
-inline bool build_has_arch(int major, int minor) { return arch_list_has(BASALT_CUDA_ARCHS, major, minor); }
+inline constexpr bool build_has_arch(int major, int minor) { return arch_list_has(BASALT_CUDA_ARCHS, major, minor); }
 
 }  // namespace basalt

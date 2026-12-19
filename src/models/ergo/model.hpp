@@ -42,6 +42,7 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     const std::string& path() const { return path_; }
     int fd() const { return fd_; }
+    int device() const { return device_; }   ///< the main card's CUDA ordinal
 
 private:
     std::string missing_tensor() const;
