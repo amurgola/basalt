@@ -265,9 +265,14 @@ class EngineControl:
     def can_sleep(self) -> bool:
         return suspend.available() or self.self_sleeps()
 
+    def _sleeps_by_itself_here(self) -> bool:
+        """Whether SLEEP and WAKE alone move the GPU state: the engine has its own sleep and the driver cannot
+        suspend the process. Where the driver can, it moves what the engine's sleep left."""
+        return self.self_sleeps() and not suspend.available()
+
     def _back_for_quit(self) -> str | None:
         """The sleeping engine's GPU state back, so QUIT can run its CUDA calls; None when it is back."""
-        if suspend.available():
+        if not self._sleeps_by_itself_here():
             return suspend.resume(self.proc.pid)
         try:
             self._vram_command("WAKE", 120.0)
@@ -281,7 +286,7 @@ class EngineControl:
         why the rest would not fit in RAM (None: it fits). Caller holds the service FIFO and the control lines.
         ValueError: not asleep (the engine is as it was)."""
         with self.sleep_lock:
-            if not suspend.available():              # the engine moves its own state: the RAM is asked first
+            if self._sleeps_by_itself_here():        # the engine moves its own state: the RAM is asked first
                 why = ram_check() if ram_check is not None else None
                 if why is not None:
                     raise why if isinstance(why, ValueError) else ValueError(why)
@@ -315,7 +320,7 @@ class EngineControl:
             if why is not None:
                 raise WakeBlocked(why)
             t = time.time()
-            if not suspend.available():              # the engine puts its own state back
+            if self._sleeps_by_itself_here():        # the engine puts its own state back
                 try:
                     out = self._vram_command("WAKE", timeout)
                 except ValueError as e:              # a card has no room: the state stays in host memory
