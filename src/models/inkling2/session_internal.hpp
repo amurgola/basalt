@@ -179,7 +179,7 @@ using namespace session_detail;
 // The guessed experts' prefetch and the read-ahead into L2 run from compute capability 9.0. Below it they cost a decode
 // pass more than they save: the side kernel takes the memory bandwidth the attention and the projections need, and an SM
 // holding its blocks changes its split of L1 and shared memory for the attention only once they end.
-static bool side_reads_on(int device) {
+inline bool side_reads_on(int device) {
     int major = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -190,7 +190,7 @@ static bool side_reads_on(int device) {
 
 // The routed experts' tile kernels sum f16 products in fp32 from compute capability 9.0. Below it the grouped kernels,
 // whose NVFP4 gate/up products are int8, cost a decode window less (the MMA rate of f16 with fp32 sums is lower).
-static bool tile_experts_on(int device) {
+inline bool tile_experts_on(int device) {
     int major = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
         (void) cudaGetLastError();

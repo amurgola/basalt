@@ -105,7 +105,7 @@ __device__ __forceinline__ void mma_f16(float (&c)[4], unsigned a0, unsigned a1,
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 // four E2M1 codes (one a byte, low nibble) as four E4M3 codes: the same values
-__device__ __forceinline__ unsigned e2m1_e4m3x4(unsigned x) {
+[[maybe_unused]] __device__ __forceinline__ unsigned e2m1_e4m3x4(unsigned x) {
     const unsigned m = x & 0x07070707u;
     const unsigned sel = (m & 0x7u) | ((m >> 4) & 0x70u) | ((m >> 8) & 0x700u) | ((m >> 12) & 0x7000u);
     return __byte_perm(0x3C383000u, 0x4C484440u, sel) | ((x & 0x08080808u) << 4);
