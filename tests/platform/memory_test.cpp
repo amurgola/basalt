@@ -357,6 +357,25 @@ int guard_reclaim_cases() {
     return fail;
 }
 // When the guard gives the mapped view back, on injected readings
+int give_back_reading_cases() {
+    int fail = 0;
+    // `first` is what a reading gives, `second` what it gives once the view was given back
+    const auto check = [&](const char* what, uint64_t first, uint64_t second, uint64_t want, int want_given) {
+        int given = 0;
+        const uint64_t got = basalt::platform::reading_after_give_back(
+            1000, [&] { return given ? second : first; }, [&] { ++given; });
+        const bool ok = got == want && given == want_given;
+        std::printf("load reading %-55s -> %llu, given back %d%s\n", what, (unsigned long long) got, given,
+                    ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    };
+    check("at the floor: judged as read", 1000, 5000, 1000, 0);
+    check("below it over pages of the view: the second reading", 999, 5000, 5000, 1);
+    check("below it with nothing to give back: still below", 999, 999, 999, 1);
+    check("no reading: nothing given back", 0, 5000, 0, 0);
+    return fail;
+}
+
 int reclaim_due_cases() {
     using namespace basalt::platform;
     int fail = 0;
@@ -698,7 +717,7 @@ using namespace memory_test;
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
-                    working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
+                    working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | give_back_reading_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)
                     memlock_limit_cases() |

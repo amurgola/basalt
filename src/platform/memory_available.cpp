@@ -343,7 +343,8 @@ struct MemoryWatchdog {
                     if (stop) return;
                 }
                 LoadMemorySample sample{floor_bytes};
-                const uint64_t avail = sample_available_memory(&sample);
+                const uint64_t avail = reading_after_give_back(
+                    floor_bytes, [&] { return sample_available_memory(&sample); }, ram_guard_reclaim_now);
                 if (avail > 0 && avail < floor_bytes) {
                     const auto group = sample.group.string();
                     const uint64_t reserve = ram_reserve();

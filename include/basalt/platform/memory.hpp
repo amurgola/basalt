@@ -233,8 +233,17 @@ inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
-/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
+/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.  A reading below the floor is
+/// judged after the guard's view is given back (ram_guard_reclaim_view): the start's own prompts read experts through it.
 void start_memory_watchdog(uint64_t floor_bytes);
+/// The reading a load is judged by: `read()`, and when that is below `floor_bytes`, `read()` again after `give_back()`.
+template <class Read, class GiveBack>
+uint64_t reading_after_give_back(uint64_t floor_bytes, Read&& read, GiveBack&& give_back) {
+    const uint64_t avail = read();
+    if (avail == 0 || avail >= floor_bytes) return avail;   // 0: the OS gives no reading
+    give_back();
+    return read();
+}
 /// Tells the watchdog the load builds a resident RAM copy of the experts (`resident`) and how big it is so far, so
 /// its error names the copy's cap instead of the resident mode.
 void watch_resident_ram(bool resident, uint64_t copy_bytes);
