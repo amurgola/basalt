@@ -324,7 +324,7 @@ are welcome ([community](../community.md)).
 An Ampere card (RTX 30 series, RTX A2000 to A6000) follows the Ada card's rule: the only card, the main card or any later
 card, in every mode a model runs, in a build that holds sm_86 code (`-DPEER_AMPERE=ON` adds 86 to
 `CMAKE_CUDA_ARCHITECTURES`; this fork's release archives are built for `"120;89;86"`). sm_80 cards (A100) are refused: the
-build holds no code for them. An 8.6 pass takes the 8.9 kernels, with three differences, because Ampere has neither the
+build holds no code for them. An 8.6 pass takes the 8.9 kernels, with four differences, because Ampere has neither the
 E4M3 conversion nor E4M3 tensor cores:
 
 - E4M3 codes become f16 or bf16 in software (`narrow_bf16.cuh`: the bits moved into an f32 and the exponent rebiased by
@@ -333,6 +333,7 @@ E4M3 conversion nor E4M3 tensor cores:
   operands hold twice each E2M1 code, so the s32 sum is four times the group's and exact, and a quarter of it is the number
   8.9's E4M3 tensor cores give. Every later operation is the same, so an Ampere card's prompt rows are an Ada card's bits.
 - The FP8 prompt product (`fp8_gemm`) decodes its codes in software before the same f16 product.
+- The routed experts' tile kernels (`expert_tile.cuh`) convert NVFP4's sub-block scale in software, exact for every code.
 
 Both older generations lack thread-block clusters (they start at compute capability 9.0), so the 8-bit hyper-connection
 read runs there in the Ada port's flat form (`hc8_gr.cu`) in place of the cluster pair. The persistent 8.9 kernels (`hc_read_ada`,
@@ -403,8 +404,18 @@ CUDA 13.5:
 
 - The whole tree builds for the three architectures with every model. One 8.6 form was missing: `fp4_cvt.cuh`'s E4M3
   unpack, which Mistral 5 Nano's attention reads, converts through `cuda_fp8.h` below 8.9.
-- No card of 8.9 or 8.6 was run with this build: the RTX 3090 was not available that day. Everything below is the RTX
-  5090 (the Blackwell half of the same binary).
+- `v0.10.0-luma.1` does not run on an 8.6 card, found on an RTX 3090 on 2026-12-21. `basalt serve` refuses it (the
+  checks of `basalt doctor` knew 12.0 and 8.9 only), and past that check Qwen4-35B-A3B stops at its first token with
+  `verify: unspecified launch failure`: from 0.7.0 on its experts run on the tile kernels, which trapped below 8.9.
+  `v0.7.0-luma.1` stops at the same place; `v0.6.2-luma.1` runs. Both are fixed in `v0.10.0-luma.2`:
+  `moe_ffn_parity` built for 8.6 passes on an RTX 3090 and stops there without the fix, and the same model runs whole
+  on an RTX 3090 under Windows (commit notes from a 14,419-token diff, a tool call, thinking): prompts at about 2,450 tok/s,
+  replies at 135 to 300 tok/s.
+- On that PC (16 GB of RAM, other programs open) the start then ended at `RAM ran out loading`: its warm-up prompt reads
+  the lent experts back through the mapped file, whose pages Windows counts as used. The load's RAM check now gives those
+  pages back and reads again before it stops, as the serving guard does.
+- No other model was run on 8.6 or 8.9 with 0.10.0. Everything below is the RTX 5090 (the Blackwell half of the same
+  binary).
 - GPU tests on the RTX 5090: 258 of 262 pass. `dense_ops_parity` fails at its old baseline as before, and
   `dec_moe_parity_nvfp4`, `_a3b` and `_a3b_kq` stop at the TMA kind this binary has never run (the `dec_moe_vram`
   error above, open since 0.5.7; the engine selects the grouped kernels, `vram` -1).

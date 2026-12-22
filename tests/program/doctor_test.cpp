@@ -52,6 +52,14 @@ int main() {
         const Finding f = check_gpus({DoctorCard{0, "RTX 3090", 8, 6}}, true, 120, true);
         check(f.problem && has(f.text, "compute capability 12.0 or 8.9"), "a build with 89 still refuses an sm_86 card");
     }
+    const DoctorCard b3090{0, "RTX 3090", 8, 6};
+    check(!check_gpus({b3090, b3090}, true, 120, true, true).problem, "a build with 86 takes Ampere cards alone");
+    check(!check_gpus({b4090}, true, 120, true, true).problem, "a build with 89 and 86 takes an Ada card alone");
+    {
+        const Finding f = check_gpus({DoctorCard{0, "RTX 2080", 7, 5}}, true, 120, true, true);
+        check(f.problem && has(f.text, "compute capability 12.0, 8.9 or 8.6") && has(f.text, "Ampere (RTX 30-series)"),
+              "a build with both older architectures names them when it refuses a card");
+    }
     check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
     check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
     {
