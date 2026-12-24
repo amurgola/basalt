@@ -97,15 +97,15 @@ public:
     bool enabled() const { return open_; }
     uint64_t budget() const { return budget_; }
 
-    /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
-    /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.  Indexes first what other processes
+    /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and
+    /// adapter), at most prompt.size() - 1 tokens; tokens == 0 when there is none.  Indexes first what other processes
     /// stored in the directory since it last looked.
-    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec);
+    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, uint64_t adapter);
 
-    /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
+    /// Each stored conversation of this identity with no pictures read with `adapter`: its live tokens,
     /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
-    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
+    void each_live_ids(uint64_t adapter, const std::function<void(const std::vector<int32_t>&)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
@@ -119,6 +119,7 @@ public:
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it),
     /// and so does one whose read stopped for want of a read buffer.  False when the entry matched has left the index
     /// since (an eviction or a rewrite of the same snapshot); one that only moved in it is read where it is.
+    /// A host allocation that fails also returns false (the file stays): the caller reads the prompt instead.
     /// With `kv`, the K/V is not copied: `out.kv` holds the layers' shapes with empty buffers and `*kv` reads their
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
@@ -162,10 +163,10 @@ public:
     Cleared clear();
 
     /// Whether an image with these live tokens is stored or queued.
-    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
+    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, uint64_t adapter) const;
 
     /// Whether each checkpoint can already be restored from a stored or queued conversation.
-    bool holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const;
+    bool holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, uint64_t adapter) const;
 
     /// Waits until every queued image is written and its RAM given back; `waiting` is called about once a second
     /// meanwhile.
@@ -228,6 +229,8 @@ private:
     void evict_locked(uint64_t need = 0);   ///< evicts least recently used jobless entries until counted bytes plus `need` fit `budget_`
     void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
+    bool load_checked(const Match& m, SavedConversation& out, std::string& error,
+                      std::unique_ptr<ConversationKvRead>* kv_read);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old

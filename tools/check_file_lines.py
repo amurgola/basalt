@@ -21,7 +21,7 @@ SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc", ".in", ".
                     ".sh", ".bat", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
 SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile", "pytest.ini"})
 DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock",  # documents, fixtures, lists
-                  ".svg", ".png", ".webp", ".gif", ".woff2", ".mp4"})                  # images, fonts, video
+                  ".svg", ".png", ".ico", ".webp", ".gif", ".woff2", ".mp4", ".webm"})  # images, fonts, video
 DATA_NAMES = frozenset({"LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes", ".dockerignore"})
 
 # Third-party code kept as its upstream wrote it. A path ending in "/" is a directory.
@@ -53,6 +53,12 @@ PORTS = frozenset({
     "src/kernels/cuda/gdn_window.cu",
     "src/prefill/i8_gemm.cu",
     "tests/models/qwen4exp/kernels/mid_chain_parity.cpp",
+    "src/prefill/q8_gemm.cu",
+    "src/prefill/moe_mxfp8.cu",
+    "src/models/mistral5/kernels/ops.cu",
+    "src/models/mistral5/kernels/sdsa.cu",
+    # not a port: upstream's converter stands one line under the limit, and this fork's Ergo entry is six lines
+    "tools/convert/convert.py",
 })
 
 

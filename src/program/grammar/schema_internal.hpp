@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "basalt/program/grammar/tool_form.hpp"
 #include "json_value.hpp"
 
 namespace basalt::program::grammar {
@@ -115,7 +116,8 @@ struct SchemaDocument {
 
 /// Builds the tree for `schema`; `root` is the document that local $refs point into (the schema itself when null).
 /// Throws std::runtime_error with llama.cpp's message when the schema is outside the supported subset.
-SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root = nullptr);
+// tool_params: the schema is a tool's whole parameter list, where "properties": {} means it takes none (#3492)
+SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root = nullptr, bool tool_params = false);
 
 /// GBNF text for a literal string, quoted and escaped.
 std::string gbnf_format_literal(const std::string& literal);
@@ -147,8 +149,6 @@ private:
 std::string schema_document_to_gbnf(const SchemaDocument& doc);
 
 /// Free-text rule for raw parameters. Strict mode requires later parameters; reserve_object gives leading '{' to JSON.
-std::string free_text_rule(SchemaConverter& c, const std::string& text_end, const std::string& param_close,
-                           const std::string& param_open, const std::string& fn_close, bool strict = false,
-                           bool reserve_object = false);
+std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict = false, bool reserve_object = false);
 
 }  // namespace basalt::program::grammar
